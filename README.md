@@ -121,6 +121,15 @@ repair keeps the file, and the next call checks it again.
 `P2F_ERR_CHECKSUM` now means the repair could not fix the file (or
 `no_repair` is set, or the server sent no torrent); the file was removed.
 
+### Custom network (`p2f_net`)
+
+`p2f_client_set_net(c, &net)` sends the client's connections through your
+own stack instead of the system sockets, for example a userspace VPN
+tunnel. `net` holds `resolve`, `connect`, `send`, `recv` and `close`
+callbacks (`resolve` may be NULL). `resolve` and `connect` can return
+`P2F_NET_PASS` to fall back to the system for that host or address; TLS
+runs on top as usual. P2PS uses it for its WireGuard tunnel on the PS4.
+
 ## JavaScript usage
 
 ```ts

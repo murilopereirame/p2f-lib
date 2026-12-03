@@ -112,6 +112,13 @@ void p2f_client_free(p2f_client *c)
     free(c);
 }
 
+void p2f_client_set_net(p2f_client *c, const p2f_net *net)
+{
+    if (c)
+        c->net = (net && net->connect && net->send && net->recv && net->close)
+                     ? net : NULL;
+}
+
 int p2f_client_set_ca_file(p2f_client *c, const char *pem_path)
 {
     char *dup;

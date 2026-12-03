@@ -41,6 +41,8 @@ struct p2f_client {
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ssl_session session; /* for TLS session resumption */
     int have_session;
+
+    const p2f_net *net;          /* NULL: system sockets */
 };
 
 /* p2f_tls.c */
@@ -53,7 +55,9 @@ int p2f_fail(p2f_client *c, int code, const char *fmt, ...);
 /* ---- HTTP (p2f_http.c) ------------------------------------------------ */
 
 typedef struct {
-    int fd;
+    int fd;                    /* system socket, or -1 */
+    const p2f_net *net;        /* set when the connection uses c->net */
+    int nh;                    /* its handle, or -1 */
     mbedtls_ssl_context *ssl;  /* NULL for plain HTTP */
     int status;
     int64_t content_length;  /* -1 if unknown */
