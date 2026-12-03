@@ -74,15 +74,45 @@ static void set_timeout(int fd, int ms)
 #define P2F_SEND_FLAGS 0
 #endif
 
+/* ---- Raw connection I/O: a system socket or a p2f_net handle --------- */
+
+static ssize_t raw_send(p2f_http *h, const void *buf, size_t len)
+{
+    ssize_t n;
+    if (h->net) {
+        n = (ssize_t)h->net->send(h->net->ctx, h->nh, buf, len);
+        if (n <= 0)
+            errno = EPIPE;
+        return n <= 0 ? -1 : n;
+    }
+    do {
+        n = send(h->fd, buf, len, P2F_SEND_FLAGS);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static ssize_t raw_recv(p2f_http *h, void *buf, size_t len)
+{
+    ssize_t n;
+    if (h->net) {
+        n = (ssize_t)h->net->recv(h->net->ctx, h->nh, buf, len);
+        if (n < 0) {
+            errno = EIO;
+            return -1;
+        }
+        return n;
+    }
+    do {
+        n = recv(h->fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 /* ---- Socket I/O for mbedTLS (blocking socket with timeouts) ----------- */
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
-    ssize_t n;
-    do {
-        n = send(fd, buf, len, P2F_SEND_FLAGS);
-    } while (n < 0 && errno == EINTR);
+    ssize_t n = raw_send((p2f_http *)ctx, buf, len);
     if (n < 0)
         return (errno == EPIPE || errno == ECONNRESET)
                    ? MBEDTLS_ERR_NET_CONN_RESET : MBEDTLS_ERR_NET_SEND_FAILED;
@@ -91,11 +121,7 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
-    ssize_t n;
-    do {
-        n = recv(fd, buf, len, 0);
-    } while (n < 0 && errno == EINTR);
+    ssize_t n = raw_recv((p2f_http *)ctx, buf, len);
     if (n < 0)
         return errno == ECONNRESET ? MBEDTLS_ERR_NET_CONN_RESET
                                    : MBEDTLS_ERR_NET_RECV_FAILED;
@@ -112,9 +138,7 @@ static int send_all(p2f_http *h, const char *buf, size_t len)
                 continue;
             n = r;
         } else {
-            n = send(h->fd, buf, len, P2F_SEND_FLAGS);
-            if (n < 0 && errno == EINTR)
-                continue;
+            n = raw_send(h, buf, len);
         }
         if (n <= 0)
             return -1;
@@ -137,13 +161,11 @@ static ssize_t conn_recv(p2f_http *h, void *buf, size_t len)
             return 0;  /* a short body is caught by the length checks */
         return r;
     }
-    do {
-        n = recv(h->fd, buf, len, 0);
-    } while (n < 0 && errno == EINTR);
+    n = raw_recv(h, buf, len);
     return n;
 }
 
-/* TLS handshake on the connected socket h->fd. */
+/* TLS handshake on the connected socket h->fd (or p2f_net handle). */
 static int tls_connect(p2f_client *c, p2f_http *h)
 {
     int rc = p2f_tls_setup(c);
@@ -159,7 +181,7 @@ static int tls_connect(p2f_client *c, p2f_http *h)
         rc = mbedtls_ssl_set_hostname(h->ssl, c->host);  /* SNI + name check */
     if (rc != 0)
         return p2f_fail(c, P2F_ERR_TLS, "TLS: setup failed (-0x%04x)", -rc);
-    mbedtls_ssl_set_bio(h->ssl, &h->fd, bio_send, bio_recv, NULL);
+    mbedtls_ssl_set_bio(h->ssl, h, bio_send, bio_recv, NULL);
     if (c->have_session)
         mbedtls_ssl_set_session(h->ssl, &c->session);  /* resume: faster */
 
@@ -257,16 +279,43 @@ int p2f_http_get_range(p2f_client *c, const char *path_query,
 
     memset(h, 0, sizeof(*h));
     h->fd = -1;
+    h->nh = -1;
     h->content_length = -1;
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(c->port);
     {
-        char why[256];
-        if (p2f_resolve(c->host, &addr.sin_addr, why, sizeof(why)) != 0)
+        char why[256] = "";
+        int rc = P2F_NET_PASS;
+        if (c->net && c->net->resolve) {
+            uint8_t ip[4];
+            rc = c->net->resolve(c->net->ctx, c->host, ip, why, sizeof(why));
+            if (rc == 0)
+                memcpy(&addr.sin_addr, ip, 4);
+        }
+        if (rc == P2F_NET_PASS)
+            rc = p2f_resolve(c->host, &addr.sin_addr, why, sizeof(why));
+        if (rc != 0)
             return p2f_fail(c, P2F_ERR_NET, "cannot resolve host '%s'%s%s%s",
                             c->host, why[0] ? " (" : "", why, why[0] ? ")" : "");
+    }
+
+    if (c->net) {
+        char why[256] = "";
+        uint8_t ip[4];
+        int nh;
+        memcpy(ip, &addr.sin_addr, 4);
+        nh = c->net->connect(c->net->ctx, ip, c->port, timeout_ms, why, sizeof(why));
+        if (nh >= 0) {
+            h->net = c->net;
+            h->nh = nh;
+            goto connected;
+        }
+        if (nh != P2F_NET_PASS)
+            return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u%s%s%s",
+                            c->host, c->port, why[0] ? " (" : "", why,
+                            why[0] ? ")" : "");
     }
 
     h->fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -284,6 +333,7 @@ int p2f_http_get_range(p2f_client *c, const char *path_query,
         return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u (errno %d)",
                         c->host, c->port, e);
     }
+connected:
     if (c->tls) {
         int rc = tls_connect(c, h);
         if (rc != P2F_OK) {
@@ -467,6 +517,10 @@ void p2f_http_close(p2f_http *h)
         free(h->ssl);
         h->ssl = NULL;
     }
+    if (h->net && h->nh >= 0)
+        h->net->close(h->net->ctx, h->nh);
+    h->net = NULL;
+    h->nh = -1;
     if (h->fd >= 0)
         close(h->fd);
     h->fd = -1;

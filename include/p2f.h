@@ -113,6 +113,41 @@ int p2f_client_set_ca_file(p2f_client *c, const char *pem_path);
  */
 int p2f_set_dns_server(const char *server);
 
+/*
+ * A custom network for this client's connections, for example a userspace
+ * VPN (P2PS uses it for WireGuard). Every hook gets `ctx`. A hook can
+ * answer P2F_NET_PASS to let the library use the system sockets for that
+ * host or address (for example an address outside the tunnel).
+ *
+ *   resolve  optional (NULL: the normal resolver). Write the IPv4 address
+ *            of host to ip[4] and return 0, or P2F_NET_PASS, or -1 with
+ *            the reason in err.
+ *   connect  open a TCP connection to ip[4]:port. Return a handle >= 0,
+ *            P2F_NET_PASS, or -1 with the reason in err. timeout_ms
+ *            (0 = none) is also the send and receive timeout of the
+ *            connection.
+ *   send     like send() on a blocking socket: bytes sent (> 0) or -1.
+ *   recv     like recv(): bytes (> 0), 0 when the peer closed, or -1
+ *            (error or timeout).
+ *   close    close the handle.
+ *
+ * The hooks can be called from any thread that uses the client. Set it
+ * before the first request; NULL goes back to the system sockets. The
+ * library keeps the pointer, so `net` must outlive the client.
+ */
+#define P2F_NET_PASS (-2)
+typedef struct p2f_net {
+    void *ctx;
+    int (*resolve)(void *ctx, const char *host, uint8_t ip[4],
+                   char *err, size_t errlen);
+    int (*connect)(void *ctx, const uint8_t ip[4], uint16_t port,
+                   int timeout_ms, char *err, size_t errlen);
+    long (*send)(void *ctx, int handle, const void *buf, size_t len);
+    long (*recv)(void *ctx, int handle, void *buf, size_t len);
+    void (*close)(void *ctx, int handle);
+} p2f_net;
+void p2f_client_set_net(p2f_client *c, const p2f_net *net);
+
 /* A text description of the last error on this client. */
 const char *p2f_last_error(const p2f_client *c);
 /* The HTTP status of the last P2F_ERR_HTTP, else 0. */
