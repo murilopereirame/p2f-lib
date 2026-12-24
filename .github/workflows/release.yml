@@ -1,12 +1,16 @@
 # Build and test everything (ci.yml), then publish:
 #   - on a merge to main (or a manual run): if VERSION has no release yet, a
-#     GitHub Release v<version> with the desktop, PS4, Android and iOS
+#     GitHub Release v<version> with the desktop, PS4 and Android
 #     libraries, the WebAssembly core and the npm tarball. A merge that does
 #     not change VERSION builds and tests, and publishes nothing.
 #   - on a GitHub release published by hand (for example from the tag that
 #     the "Bump version" workflow made): the same files, attached to that
 #     release. Its tag must be v<VERSION>.
-#   - either way, the npm package @murilopereirame/p2f-lib on GitHub
+#   - on main, if the release of VERSION is there but has no npm tarball (its
+#     own build did not finish): the files are attached to it.
+#   The iOS library has its own workflow (ios.yml), so nothing waits for a
+#   macOS runner.
+#   - in every case, the npm package @murilopereirame/p2f-lib on GitHub
 #     Packages, if that version is not there yet.
 name: Release
 
@@ -33,6 +37,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: p2f-lib*
@@ -53,7 +59,14 @@ jobs:
               exit 1
             fi
             echo "exists=attach" >> "$GITHUB_OUTPUT"
-          elif gh release view "v$v" >/dev/null 2>&1; then
+          elif assets=$(gh release view "v$v" --json assets --jq '.assets[].name' 2>/dev/null); then
+            # Finish a release that has no files, if this is still its code.
+            if ! grep -qx "murilopereirame-p2f-lib-$v.tgz" <<< "$assets" &&
+               git diff --quiet "v$v" HEAD -- . ':!.github' ':!README.md'; then
+              echo "exists=attach" >> "$GITHUB_OUTPUT"
+              echo "::notice::v$v has no files yet: attaching them."
+              exit 0
+            fi
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "::notice::v$v is already released. Bump VERSION and js/package.json to publish."
           else
@@ -72,7 +85,7 @@ jobs:
           - \`p2f-lib-$v-ps4.tar.gz\`: PS4 (OpenOrbis) static library + header
           - \`p2f-lib-$v-linux-x86_64.tar.gz\`: desktop static library, header, \`p2f-cli\`
           - \`p2f-lib-$v-android.tar.gz\`: Android static libraries (arm64-v8a, armeabi-v7a, x86_64; API 24+) + headers
-          - \`p2f-lib-$v-ios.zip\`: \`P2F.xcframework\` (iOS 13+ device and simulator)
+          - \`p2f-lib-$v-ios.zip\`: \`P2F.xcframework\` (iOS 13+ device and simulator), if the iOS workflow was run for this tag
           - \`p2f-$v.wasm\`: the WebAssembly core
           - \`murilopereirame-p2f-lib-$v.tgz\`: the JavaScript package (also on GitHub Packages)
 

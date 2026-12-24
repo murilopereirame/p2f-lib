@@ -169,7 +169,7 @@ Each release has the npm tarball attached, so no registry login is needed:
 
 ```json
 "dependencies": {
-  "p2f-lib": "https://github.com/murilopereirame/p2f-lib/releases/download/v0.4.0/murilopereirame-p2f-lib-0.4.0.tgz"
+  "p2f-lib": "https://github.com/murilopereirame/p2f-lib/releases/download/v0.5.0/murilopereirame-p2f-lib-0.5.0.tgz"
 }
 ```
 
@@ -181,8 +181,13 @@ It is also on GitHub Packages as `@murilopereirame/p2f-lib` (needs an
 Every merge to `main` builds and tests everything. If `VERSION` (and
 `js/package.json`, which must match) holds a version that has no release yet,
 the workflow publishes it: a GitHub Release `v<version>` with the PS4,
-desktop, Android and iOS bundles, the WebAssembly core and the npm tarball, plus the npm
+desktop and Android bundles, the WebAssembly core and the npm tarball, plus the npm
 package on GitHub Packages.
+
+The iOS bundle has its own workflow, **iOS**, because GitHub often has no free
+macOS runner. It starts when you publish a release and attaches its zip when
+it is done; nothing waits for it. If it fails, or the release was made by a
+merge, run it from the Actions tab with the release tag.
 
 To release:
 
