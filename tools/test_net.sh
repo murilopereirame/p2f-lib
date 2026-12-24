@@ -89,13 +89,30 @@ else
   get http://dual.test:$PORT --dns $DNS && [ $ms -lt 2000 ] \
     && ok "IPv4 and IPv6 host, server on IPv6 only, $ms ms" || bad "dual host, IPv6 server ($ms ms, $out)"
   : > "$T/host.log"
-  get "http://[::1%25lo]:$PORT" && [ "$(sort -u "$T/host.log")" = "[::1]:$PORT" ] \
-    && ok "interface name in the URL, not sent to the server" || bad "interface name ($out, $(sort -u "$T/host.log"))"
+  get "http://[::1%251]:$PORT" && [ "$(sort -u "$T/host.log")" = "[::1]:$PORT" ] \
+    && ok "zone number in the URL, not sent to the server" || bad "zone number ($out, $(sort -u "$T/host.log"))"
   stop_server; stop_dns
   start_dns ::1
   start_server
   get http://myserver.test:$PORT --dns "[::1]:$DNSPORT" && ok "dns: server with an IPv6 address" || bad "dns over IPv6 ($out)"
   stop_server; stop_dns
+  # A link-local address of this machine, with its interface name.
+  ll=$(python3 -I -c '
+import ipaddress
+for l in open("/proc/net/if_inet6"):
+    ip, _, _, scope, flags, dev = l.split()
+    if scope == "20" and flags == "80":
+        print(ipaddress.ip_address(bytes.fromhex(ip)), dev); break')
+  if [ -n "$ll" ]; then
+    read -r lladdr lldev <<< "$ll"
+    : > "$T/host.log"
+    start_server LISTEN="$lladdr%$lldev" HOST_LOG="$T/host.log"
+    get "http://[$lladdr%25$lldev]:$PORT" && [ "$(sort -u "$T/host.log")" = "[$lladdr]:$PORT" ] \
+      && ok "link-local address with an interface name" || bad "link-local ($out, $(sort -u "$T/host.log"))"
+    stop_server
+  else
+    echo "SKIP  link-local test: this machine has no such address"
+  fi
   C="$T/certs"; python3 -I tools/make_test_certs.py "$C"
   start_server LISTEN=::1 TLS_CERT="$C/rsa.pem" TLS_KEY="$C/rsa.key"
   get "https://[::1]:$PORT" --ca "$C/ca.pem" && ok "https with an IPv6 address" || bad "https with an IPv6 address ($out)"
