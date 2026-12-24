@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
-#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include "p2f.h"
 
@@ -18,13 +18,33 @@
 
 /* ---- Platform layer: see include/p2f_platform.h ----------------------- */
 
-/* p2f_dns.c: literal, cache, DNS override, then p2f_platform_resolve. */
-int p2f_resolve(const char *host, struct in_addr *out, char *err, size_t errlen);
+/* The most addresses of one host that are looked at. */
+#define P2F_MAX_ADDRS 16
+
+/* p2f_dns.c: literal, cache, DNS override, then p2f_platform_resolve.
+ * Return the number of addresses in out, best first, or -1. */
+int p2f_resolve(const char *host, p2f_addr *out, int max, char *err, size_t errlen);
+/* addr worked for host: give it first while the host is in the cache. */
+void p2f_resolve_prefer(const char *host, const p2f_addr *addr);
+
+/* ---- Sockets (p2f_socket.c) ------------------------------------------- */
+
+/* Read "10.0.0.1", "2001:db8::1" or "fe80::1%2". Return 0 on success. */
+int p2f_addr_parse(const char *text, p2f_addr *out);
+int p2f_addr_from_sockaddr(const struct sockaddr *sa, p2f_addr *out);
+socklen_t p2f_addr_to_sockaddr(const p2f_addr *a, uint16_t port,
+                               struct sockaddr_storage *out);
+/* Connect to the first of the n addresses that answers. Return a blocking
+ * socket with timeouts set, and its index in *winner; or -1, errno in *why. */
+int p2f_connect(const p2f_addr *addrs, int n, uint16_t port, int timeout_ms,
+                int *winner, int *why);
 
 /* ---- Client ----------------------------------------------------------- */
 
 struct p2f_client {
-    char host[256];
+    char host[256];       /* for the lookup; an IPv6 address may have a %zone */
+    char tls_name[256];   /* host without the zone, for the certificate */
+    char authority[260];  /* tls_name, in brackets if IPv6 */
     uint16_t port;
     char base_path[256];  /* "" or "/prefix" (no trailing slash) */
     char *token;

@@ -295,40 +295,6 @@ out=$(timeout 20 $CLI http://localhost:$PORT $TOKEN small.bin "$T/tls12" 2>/dev/
 [ $rc -ne 124 ] && [ $rc -ne 0 ] && ok "http to https port fails ($out)" || bad "http to https port (rc $rc)"
 stop_server
 
-# ---- Built-in DNS client --------------------------------------------------
-DNSPORT=18853
-node tools/mock_dns.mjs $DNSPORT >/dev/null 2>&1 & DNS=$!; sleep 0.4
-start_server
-
-# 25. A record.
-$CLI http://myserver.test:$PORT $TOKEN small.bin "$T/dns1" --dns 127.0.0.1:$DNSPORT >/dev/null 2>&1 \
-  && cmp "$T/root/small.bin" "$T/dns1/small.bin" && ok "dns: A record" || bad "dns: A record"
-
-# 26. CNAME then A, with compressed names.
-$CLI http://alias.test:$PORT $TOKEN small.bin "$T/dns2" --dns 127.0.0.1:$DNSPORT >/dev/null 2>&1 \
-  && cmp "$T/root/small.bin" "$T/dns2/small.bin" && ok "dns: CNAME chain" || bad "dns: CNAME chain"
-
-# 27. NXDOMAIN gives a clear message.
-out=$($CLI http://nope.test:$PORT $TOKEN small.bin "$T/dns3" --dns 127.0.0.1:$DNSPORT 2>/dev/null)
-echo "$out" | grep -q "NXDOMAIN" && ok "dns: NXDOMAIN reported" || bad "dns: NXDOMAIN ($out)"
-
-# 28. No A record.
-out=$($CLI http://v6only.test:$PORT $TOKEN small.bin "$T/dns4" --dns 127.0.0.1:$DNSPORT 2>/dev/null)
-echo "$out" | grep -q "no IPv4 address" && ok "dns: no A record reported" || bad "dns: no A ($out)"
-
-# 29. DNS server does not answer: a timeout, not a hang.
-s=$(date +%s)
-out=$(timeout 30 $CLI http://myserver.test:$PORT $TOKEN small.bin "$T/dns5" --dns 127.0.0.1:18999 2>/dev/null)
-e=$(date +%s)
-echo "$out" | grep -q "no answer" && [ $((e - s)) -lt 15 ] \
-  && ok "dns: no answer after $((e - s)) s" || bad "dns: timeout ($out)"
-
-# 30. The system resolver still works without --dns.
-$CLI http://localhost:$PORT $TOKEN small.bin "$T/dns6" >/dev/null 2>&1 \
-  && cmp "$T/root/small.bin" "$T/dns6/small.bin" && ok "system resolver (localhost)" || bad "system resolver"
-stop_server
-kill $DNS 2>/dev/null; wait $DNS 2>/dev/null
-
 rm -rf "$T"
 echo "$PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

@@ -24,12 +24,72 @@ int p2f_last_status(const p2f_client *c)
     return c ? c->last_status : 0;
 }
 
+/* Read "host", "host:port", "[ipv6]" or "[ipv6]:port" into the client. */
+static int parse_authority(p2f_client *c, const char *s, size_t len)
+{
+    const char *end = s + len, *host = s, *host_end, *port;
+    char *zone;
+    size_t n;
+    int ipv6 = len > 0 && *s == '[';
+
+    if (ipv6) {
+        host = s + 1;
+        host_end = memchr(host, ']', (size_t)(end - host));
+        if (!host_end)
+            return -1;
+        port = host_end + 1;
+        if (port < end && *port != ':')
+            return -1;
+    } else {
+        host_end = memchr(s, ':', len);
+        if (!host_end)
+            host_end = end;
+        port = host_end;
+        /* "2001:db8::1" without brackets: the port is not clear. */
+        if (port < end && memchr(port + 1, ':', (size_t)(end - port - 1)))
+            return -1;
+    }
+    if (port < end) {
+        long v = strtol(port + 1, NULL, 10);
+        if (v <= 0 || v > 65535)
+            return -1;
+        c->port = (uint16_t)v;
+    }
+    n = (size_t)(host_end - host);
+    if (n == 0 || n >= sizeof(c->host))
+        return -1;
+    memcpy(c->host, host, n);
+    c->host[n] = '\0';
+
+    strcpy(c->tls_name, c->host);
+    if (!ipv6) {
+        strcpy(c->authority, c->host);
+        return 0;
+    }
+    /* A link-local address has a zone: [fe80::1%25eth0] (RFC 6874), or a
+     * bare "%". The server must not see it, so it stays out of tls_name. */
+    zone = strchr(c->host, '%');
+    if (zone) {
+        c->tls_name[zone - c->host] = '\0';
+        if (strncmp(zone, "%25", 3) == 0 && zone[3])
+            memmove(zone + 1, zone + 3, strlen(zone + 3) + 1);
+        if (!zone[1])
+            return -1;
+    }
+    {
+        p2f_addr a;
+        if (p2f_addr_parse(c->tls_name, &a) != 0 || a.family != 6)
+            return -1;
+    }
+    snprintf(c->authority, sizeof(c->authority), "[%s]", c->tls_name);
+    return 0;
+}
+
 int p2f_client_new(p2f_client **out, const char *base_url, const char *token,
                    int timeout_ms)
 {
     p2f_client *c;
     const char *p, *host_end, *path;
-    size_t host_len;
     int tls;
 
     *out = NULL;
@@ -62,22 +122,8 @@ int p2f_client_new(p2f_client **out, const char *base_url, const char *token,
 
     path = strchr(p, '/');
     host_end = path ? path : p + strlen(p);
-    {
-        const char *colon = memchr(p, ':', (size_t)(host_end - p));
-        if (colon) {
-            long port = strtol(colon + 1, NULL, 10);
-            if (port <= 0 || port > 65535)
-                goto bad;
-            c->port = (uint16_t)port;
-            host_len = (size_t)(colon - p);
-        } else {
-            host_len = (size_t)(host_end - p);
-        }
-    }
-    if (host_len == 0 || host_len >= sizeof(c->host))
+    if (parse_authority(c, p, (size_t)(host_end - p)) != 0)
         goto bad;
-    memcpy(c->host, p, host_len);
-    c->host[host_len] = '\0';
 
     if (path) {
         size_t n = strlen(path);

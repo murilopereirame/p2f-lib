@@ -42,6 +42,12 @@ What the library does:
   is `p2f_retry_delay_ms()` in `src/p2f_policy.c`.
 - HTTP or HTTPS (TLS 1.2, mbedTLS, built-in Mozilla CA list or your own CA),
   and a small DNS client for consoles with a weak resolver (native builds).
+- **IPv4 and IPv6.** An IPv6 address goes in brackets in the URL
+  (`http://[2001:db8::1]:8000`, or `http://[fe80::1%25eth0]:8000` for a
+  link-local one). A host with several addresses is tried as in RFC 8305: if
+  one fails or takes more than 250 ms, the next one starts too, and the
+  first connection wins. So a broken IPv6 route does not stop a download.
+  (In the JavaScript package, `fetch()` picks the address.)
 
 ## Layout
 
@@ -126,8 +132,10 @@ repair keeps the file, and the next call checks it again.
 `p2f_client_set_net(c, &net)` sends the client's connections through your
 own stack instead of the system sockets, for example a userspace VPN
 tunnel. `net` holds `resolve`, `connect`, `send`, `recv` and `close`
-callbacks (`resolve` may be NULL). `resolve` and `connect` can return
-`P2F_NET_PASS` to fall back to the system for that host or address; TLS
+callbacks (`resolve` may be NULL). Addresses are `p2f_addr` (IPv4 or IPv6).
+`resolve` and `connect` can return `P2F_NET_PASS` to fall back to the system
+for that host or address. If `connect` fails for an address (-1), the
+library does not go around the custom network with another one. TLS
 runs on top as usual. P2PS uses it for its WireGuard tunnel on the PS4.
 
 ## JavaScript usage
