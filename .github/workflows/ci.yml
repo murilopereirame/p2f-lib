@@ -33,7 +33,11 @@ jobs:
         run: scripts/install_toolchains.sh ps4 wasm | tee -a "$GITHUB_ENV"
 
       - name: Desktop library + end-to-end tests
-        run: make -j"$(nproc)" test
+        env:
+          REQUIRE_IPV6: '1'  # fail, not skip, if the runner has no IPv6
+        run: |
+          make -j"$(nproc)" host
+          make test
       - name: PS4 library
         run: make -j"$(nproc)" ps4 PS4_AR=llvm-ar
       - name: WebAssembly core

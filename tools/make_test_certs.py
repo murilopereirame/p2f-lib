@@ -5,8 +5,8 @@ Usage: make_test_certs.py <out_dir>
 
 Writes:
   ca.pem                 test root CA (RSA)
-  rsa.pem / rsa.key      server cert (RSA) for localhost and 127.0.0.1
-  ec.pem / ec.key        server cert (ECDSA P-256) for localhost and 127.0.0.1
+  rsa.pem / rsa.key      server cert (RSA) for localhost, 127.0.0.1 and ::1
+  ec.pem / ec.key        server cert (ECDSA P-256) for localhost, 127.0.0.1 and ::1
   other.pem / other.key  server cert for other.example only (name mismatch)
   old.pem / old.key      expired server cert for localhost
   self.pem / self.key    self-signed server cert for localhost
@@ -53,7 +53,8 @@ def cert(subject_cn, pub, issuer_cn, issuer_key, sans, ca=False,
     return b.sign(issuer_key, hashes.SHA256())
 
 
-local = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+local = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+         x509.IPAddress(ipaddress.ip_address("::1"))]
 
 ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 ca = cert("p2f test CA", ca_key.public_key(), "p2f test CA", ca_key, None, ca=True,

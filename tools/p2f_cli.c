@@ -2,7 +2,7 @@
  * Command-line client and test tool for p2f-lib.
  *   p2f-cli <base_url> <token> <remote_path> <local_dir> [--abort-at N]
  *           [--abort-preparing] [--prepare-timeout ms] [--ls] [--ca file.pem]
- *           [--dns ip[:port]] [--no-repair]
+ *           [--dns ip[:port]] [--no-repair]   (IPv6: [::1]:53)
  * With a repair, it prints "repaired N pieces" (the tests read this).
  */
 #include <stdio.h>

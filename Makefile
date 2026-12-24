@@ -1,7 +1,8 @@
 # p2f-lib: one C library for desktop, PS4, WebAssembly, Android and iOS.
 #
 #   make              desktop library + p2f-cli     -> build/host/
-#   make test         desktop build + end-to-end tests (needs Node 20+)
+#   make test         desktop build + end-to-end tests (needs Node 20+):
+#                     test-host (transfers, HTTPS), test-net (names, DNS, IPv6)
 #   make ps4          PS4 library (OpenOrbis)        -> build/ps4/libp2f.a
 #                     needs OO_PS4_TOOLCHAIN=/path/to/PS4Toolchain. It has no
 #                     platform layer: the app defines the hooks in
@@ -23,11 +24,13 @@ MBEDTLS  := third_party/mbedtls
 CJSON    := third_party/cJSON
 
 CORE_SRC := src/p2f_client.c src/p2f_http.c src/p2f_crypto.c src/p2f_policy.c \
-            src/p2f_download.c src/p2f_repair.c src/p2f_tls.c src/p2f_dns.c src/ca_bundle.c \
+            src/p2f_download.c src/p2f_repair.c src/p2f_tls.c src/p2f_dns.c \
+            src/p2f_socket.c src/ca_bundle.c \
             $(CJSON)/cJSON.c
 MBED_SRC := $(wildcard $(MBEDTLS)/library/*.c)
 DEFS     := -DMBEDTLS_CONFIG_FILE='"p2f_mbedtls_config.h"' -DP2F_VERSION='"$(VERSION)"'
 INCS     := -Iinclude -Isrc -I$(MBEDTLS)/include -I$(CJSON)
+HEADERS  := $(wildcard include/*.h src/*.h)
 
 all: host
 
@@ -52,12 +55,17 @@ $(HOST)/$(MBEDTLS)/%.o: $(MBEDTLS)/%.c src/p2f_mbedtls_config.h
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -w -c -o $@ $<
 
-$(HOST)/%.o: %.c src/p2f_mbedtls_config.h VERSION
+$(HOST)/%.o: %.c $(HEADERS) VERSION
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c -o $@ $<
 
-test: host
+test: test-host test-net
+
+test-host: host
 	tools/test_host.sh
+
+test-net: host
+	tools/test_net.sh
 
 # ---- PS4 (OpenOrbis) -----------------------------------------------------
 
@@ -80,7 +88,7 @@ $(PS4)/$(MBEDTLS)/%.o: $(MBEDTLS)/%.c src/p2f_mbedtls_config.h
 	@mkdir -p $(dir $@)
 	$(PS4_CC) $(PS4_CFLAGS) -w -c -o $@ $<
 
-$(PS4)/%.o: %.c src/p2f_mbedtls_config.h VERSION
+$(PS4)/%.o: %.c $(HEADERS) VERSION
 	@test -n "$(OO_PS4_TOOLCHAIN)" || { echo "Set OO_PS4_TOOLCHAIN"; exit 1; }
 	@mkdir -p $(dir $@)
 	$(PS4_CC) $(PS4_CFLAGS) -Wall -c -o $@ $<
@@ -111,7 +119,7 @@ $(WASM)/$(MBEDTLS)/%.o: $(MBEDTLS)/%.c src/p2f_mbedtls_config_wasm.h
 	@mkdir -p $(dir $@)
 	$(WASM_CC) $(WASM_CFLAGS) -w -c -o $@ $<
 
-$(WASM)/%.o: %.c src/p2f_mbedtls_config_wasm.h VERSION
+$(WASM)/%.o: %.c $(HEADERS) VERSION
 	@test -n "$(WASI_SDK_PATH)" || { echo "Set WASI_SDK_PATH"; exit 1; }
 	@mkdir -p $(dir $@)
 	$(WASM_CC) $(WASM_CFLAGS) -Wall -c -o $@ $<
@@ -130,7 +138,7 @@ $(1)/$(MBEDTLS)/%.o: $(MBEDTLS)/%.c src/p2f_mbedtls_config.h
 	@mkdir -p $$(dir $$@)
 	$(2) $(4) -w -c -o $$@ $$<
 
-$(1)/%.o: %.c src/p2f_mbedtls_config.h VERSION
+$(1)/%.o: %.c $(HEADERS) VERSION
 	@mkdir -p $$(dir $$@)
 	$(2) $(4) -Wall -Wextra -c -o $$@ $$<
 endef
@@ -223,4 +231,4 @@ endef
 clean:
 	rm -rf build dist
 
-.PHONY: all host test ps4 wasm android android-check ios dist dist-host dist-ps4 dist-wasm dist-android dist-ios clean
+.PHONY: all host test test-host test-net ps4 wasm android android-check ios dist dist-host dist-ps4 dist-wasm dist-android dist-ios clean

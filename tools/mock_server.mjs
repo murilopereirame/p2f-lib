@@ -15,6 +15,8 @@
 //                     404json (the server's own 404), 503
 //      PIECE_LEN=N    torrent piece length (default 262144)
 //      RANGE_LOG=file append each /api/raw Range header (or "-") to file
+//      LISTEN=addr    the address to listen on (default 127.0.0.1)
+//      HOST_LOG=file  append each Host header to file
 //      NO_TORRENT=1   send no torrentBase64 (an old server: no repair)
 //      CORRUPT_RANGES=N  the first N bounded range answers have one byte
 //                     flipped (bad data on the wire)
@@ -106,6 +108,7 @@ function resolve(rel) {
 }
 
 const handler = (req, res) => {
+  if (process.env.HOST_LOG) fs.appendFileSync(process.env.HOST_LOG, `${req.headers.host}\n`);
   const url = new URL(req.url, "http://x");
   if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, { error: "unauthorized" });
   const rel = url.searchParams.get("path") ?? "";
@@ -204,4 +207,4 @@ const srv = process.env.TLS_CERT
   ? https.createServer({ cert: fs.readFileSync(process.env.TLS_CERT), key: fs.readFileSync(process.env.TLS_KEY),
       maxVersion: "TLSv1.2" }, handler)
   : http.createServer(handler);
-srv.listen(Number(port), "127.0.0.1", () => console.log(`mock on ${port}`));
+srv.listen(Number(port), process.env.LISTEN || "127.0.0.1", () => console.log(`mock on ${port}`));

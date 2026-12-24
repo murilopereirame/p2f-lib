@@ -11,7 +11,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <netinet/in.h>
+
+#include "p2f.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,10 +23,12 @@ extern "C" {
 /* Fill buf with secure random bytes. Return 0 on success. */
 int p2f_platform_random(void *buf, size_t len);
 
-/* Resolve a host name to an IPv4 address with the system resolver.
- * Return 0 on success; on failure write the reason to err (may be empty).
- * (IP literals, the DNS override and the cache are handled before this.) */
-int p2f_platform_resolve(const char *host, struct in_addr *out,
+/* Resolve a host name with the system resolver. Write up to max addresses
+ * (IPv4 and IPv6) to out, best first, and return how many; on failure
+ * return -1 and write the reason to err (may be empty).
+ * (IP literals, the DNS override and the cache are handled before this;
+ * only an IPv6 address with an interface name, fe80::1%eth0, comes here.) */
+int p2f_platform_resolve(const char *host, p2f_addr *out, int max,
                          char *err, size_t errlen);
 
 /* Sleep. */
@@ -36,11 +39,14 @@ uint64_t p2f_platform_now_ms(void);
 
 /* ---- Provided by the library, for platform code ------------------------ */
 
-/* One DNS A-record query over UDP to server:port. Return 0 on success.
+/* Ask the DNS server at server:port (an IP address; port 0 is 53) for the
+ * A and AAAA records of host, over UDP. Write up to max addresses to out,
+ * IPv4 first, and return how many, or -1 with the reason in err. With
+ * max = 1 the answer is IPv6 only if the host has no IPv4 address.
  * Useful as a fallback when the system resolver is unreliable. */
-int p2f_dns_query_a(const char *server, uint16_t port, const char *host,
-                    int timeout_ms, struct in_addr *out,
-                    char *err, size_t errlen);
+int p2f_dns_query(const char *server, uint16_t port, const char *host,
+                  int timeout_ms, p2f_addr *out, int max,
+                  char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

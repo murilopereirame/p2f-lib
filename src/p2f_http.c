@@ -11,10 +11,6 @@
 #include <strings.h>
 #include <unistd.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
 
 #include "p2f_internal.h"
 
@@ -54,20 +50,9 @@ char *p2f_urlencode(const char *s)
     return out;
 }
 
-static void set_timeout(int fd, int ms)
-{
-    struct timeval tv;
-    if (ms <= 0)
-        return;
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
 /* A write to a socket the server closed raises SIGPIPE, which ends the app
  * on Android and iOS. Linux (and Android) take a per-call flag; Apple
- * systems a socket option (set in connect below). */
+ * systems a socket option (set in p2f_socket.c). */
 #if defined(__linux__)
 #define P2F_SEND_FLAGS MSG_NOSIGNAL
 #else
@@ -178,7 +163,7 @@ static int tls_connect(p2f_client *c, p2f_http *h)
     mbedtls_ssl_init(h->ssl);
     rc = mbedtls_ssl_setup(h->ssl, &c->ssl_conf);
     if (rc == 0)
-        rc = mbedtls_ssl_set_hostname(h->ssl, c->host);  /* SNI + name check */
+        rc = mbedtls_ssl_set_hostname(h->ssl, c->tls_name);  /* SNI + name check */
     if (rc != 0)
         return p2f_fail(c, P2F_ERR_TLS, "TLS: setup failed (-0x%04x)", -rc);
     mbedtls_ssl_set_bio(h->ssl, h, bio_send, bio_recv, NULL);
@@ -269,71 +254,70 @@ int p2f_http_get(p2f_client *c, const char *path_query, int64_t range_start,
     return p2f_http_get_range(c, path_query, range_start, -1, timeout_ms, h);
 }
 
+/* Connect h to the server: the custom network (c->net), else system sockets. */
+static int open_connection(p2f_client *c, int timeout_ms, p2f_http *h)
+{
+    p2f_addr addrs[P2F_MAX_ADDRS];
+    char why[256] = "";
+    int n = P2F_NET_PASS, winner = 0, err = 0;
+
+    if (c->net && c->net->resolve)
+        n = c->net->resolve(c->net->ctx, c->host, addrs, P2F_MAX_ADDRS, why, sizeof(why));
+    if (n == P2F_NET_PASS)
+        n = p2f_resolve(c->host, addrs, P2F_MAX_ADDRS, why, sizeof(why));
+    if (n <= 0)
+        return p2f_fail(c, P2F_ERR_NET, "cannot resolve host '%s'%s%s%s",
+                        c->host, why[0] ? " (" : "", why, why[0] ? ")" : "");
+
+    if (c->net) {
+        int i, passed = 0, refused = 0;
+        why[0] = '\0';
+        for (i = 0; i < n; i++) {
+            int nh = c->net->connect(c->net->ctx, &addrs[i], c->port,
+                                     timeout_ms, why, sizeof(why));
+            if (nh >= 0) {
+                h->net = c->net;
+                h->nh = nh;
+                return P2F_OK;
+            }
+            if (nh == P2F_NET_PASS)
+                addrs[passed++] = addrs[i];
+            else
+                refused = 1;
+        }
+        /* An address that belongs to the custom network failed there: do
+         * not go around it (a VPN) with another address of the host. */
+        if (refused)
+            return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u%s%s%s",
+                            c->authority, c->port, why[0] ? " (" : "", why,
+                            why[0] ? ")" : "");
+        n = passed;
+    }
+
+    h->fd = p2f_connect(addrs, n, c->port, timeout_ms, &winner, &err);
+    if (h->fd < 0)
+        return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u (errno %d)",
+                        c->authority, c->port, err);
+    if (winner > 0)
+        p2f_resolve_prefer(c->host, &addrs[winner]);
+    return P2F_OK;
+}
+
 int p2f_http_get_range(p2f_client *c, const char *path_query,
                        int64_t range_start, int64_t range_end,
                        int timeout_ms, p2f_http *h)
 {
-    struct sockaddr_in addr;
     char req[4096], line[2048];
-    int one = 1, n;
+    int n;
 
     memset(h, 0, sizeof(*h));
     h->fd = -1;
     h->nh = -1;
     h->content_length = -1;
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(c->port);
-    {
-        char why[256] = "";
-        int rc = P2F_NET_PASS;
-        if (c->net && c->net->resolve) {
-            uint8_t ip[4];
-            rc = c->net->resolve(c->net->ctx, c->host, ip, why, sizeof(why));
-            if (rc == 0)
-                memcpy(&addr.sin_addr, ip, 4);
-        }
-        if (rc == P2F_NET_PASS)
-            rc = p2f_resolve(c->host, &addr.sin_addr, why, sizeof(why));
-        if (rc != 0)
-            return p2f_fail(c, P2F_ERR_NET, "cannot resolve host '%s'%s%s%s",
-                            c->host, why[0] ? " (" : "", why, why[0] ? ")" : "");
-    }
-
-    if (c->net) {
-        char why[256] = "";
-        uint8_t ip[4];
-        int nh;
-        memcpy(ip, &addr.sin_addr, 4);
-        nh = c->net->connect(c->net->ctx, ip, c->port, timeout_ms, why, sizeof(why));
-        if (nh >= 0) {
-            h->net = c->net;
-            h->nh = nh;
-            goto connected;
-        }
-        if (nh != P2F_NET_PASS)
-            return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u%s%s%s",
-                            c->host, c->port, why[0] ? " (" : "", why,
-                            why[0] ? ")" : "");
-    }
-
-    h->fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (h->fd < 0)
-        return p2f_fail(c, P2F_ERR_NET, "socket failed (errno %d)", errno);
-    set_timeout(h->fd, timeout_ms);
-    setsockopt(h->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
-    setsockopt(h->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-
-    if (connect(h->fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int e = errno;
-        p2f_http_close(h);
-        return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u (errno %d)",
-                        c->host, c->port, e);
-    }
-connected:
+    n = open_connection(c, timeout_ms, h);
+    if (n != P2F_OK)
+        return n;
     if (c->tls) {
         int rc = tls_connect(c, h);
         if (rc != P2F_OK) {
@@ -349,7 +333,7 @@ connected:
                  "User-Agent: " USER_AGENT "\r\n"
                  "Accept-Encoding: identity\r\n"
                  "Connection: close\r\n",
-                 c->base_path, path_query, c->host, c->port, c->token);
+                 c->base_path, path_query, c->authority, c->port, c->token);
     if (n > 0 && range_end >= range_start && range_start >= 0 &&
         (size_t)n < sizeof(req))
         n += snprintf(req + n, sizeof(req) - (size_t)n,

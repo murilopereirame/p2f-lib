@@ -107,11 +107,19 @@ void p2f_client_free(p2f_client *c);
 int p2f_client_set_ca_file(p2f_client *c, const char *pem_path);
 
 /*
- * Use this DNS server ("1.1.1.1" or "192.168.1.1:53") for all host names,
+ * Use this DNS server ("1.1.1.1", "192.168.1.1:53", "2606:4700:4700::1111"
+ * or "[2606:4700:4700::1111]:53") for all host names,
  * instead of the system resolver. NULL or "" goes back to the system
  * resolver. This setting is global (all clients).
  */
 int p2f_set_dns_server(const char *server);
+
+/* An IP address. */
+typedef struct p2f_addr {
+    uint8_t family;     /* 4 or 6 */
+    uint8_t ip[16];     /* network order; IPv4 uses the first 4 bytes */
+    uint32_t scope_id;  /* interface of an IPv6 link-local address, else 0 */
+} p2f_addr;
 
 /*
  * A custom network for this client's connections, for example a userspace
@@ -119,11 +127,13 @@ int p2f_set_dns_server(const char *server);
  * answer P2F_NET_PASS to let the library use the system sockets for that
  * host or address (for example an address outside the tunnel).
  *
- *   resolve  optional (NULL: the normal resolver). Write the IPv4 address
- *            of host to ip[4] and return 0, or P2F_NET_PASS, or -1 with
- *            the reason in err.
- *   connect  open a TCP connection to ip[4]:port. Return a handle >= 0,
- *            P2F_NET_PASS, or -1 with the reason in err. timeout_ms
+ *   resolve  optional (NULL: the normal resolver). Write up to max
+ *            addresses of host to out, best first, and return how many,
+ *            or P2F_NET_PASS, or -1 with the reason in err.
+ *   connect  open a TCP connection to addr:port. Return a handle >= 0,
+ *            P2F_NET_PASS, or -1 with the reason in err. It is called for
+ *            each address of the host until one connects. If all pass, the
+ *            system sockets are used; after a -1 they are not. timeout_ms
  *            (0 = none) is also the send and receive timeout of the
  *            connection.
  *   send     like send() on a blocking socket: bytes sent (> 0) or -1.
@@ -138,9 +148,9 @@ int p2f_set_dns_server(const char *server);
 #define P2F_NET_PASS (-2)
 typedef struct p2f_net {
     void *ctx;
-    int (*resolve)(void *ctx, const char *host, uint8_t ip[4],
+    int (*resolve)(void *ctx, const char *host, p2f_addr *out, int max,
                    char *err, size_t errlen);
-    int (*connect)(void *ctx, const uint8_t ip[4], uint16_t port,
+    int (*connect)(void *ctx, const p2f_addr *addr, uint16_t port,
                    int timeout_ms, char *err, size_t errlen);
     long (*send)(void *ctx, int handle, const void *buf, size_t len);
     long (*recv)(void *ctx, int handle, void *buf, size_t len);
