@@ -30,6 +30,7 @@
 
 #define BLOCK_LEN 16
 #define IO_BUF (256 * 1024)
+#define MAX_PIECE (64 * 1024 * 1024)  /* the server uses up to 8 MiB */
 
 typedef struct {
     char *remote;    /* path on the server */
@@ -417,10 +418,40 @@ static int fetch_meta(p2f_client *c, const char *remote, const char *ck,
     return rc;
 }
 
+/*
+ * The piece layout of the torrent in m. *torrent holds the bytes that *t
+ * points into; the caller frees it. On an error nothing is left to free.
+ */
+static int load_layout(p2f_client *c, const file_meta *m, const char *remote,
+                       uint8_t **torrent, p2f_torrent_layout *t)
+{
+    const unsigned char *b64 = (const unsigned char *)m->torrent_b64;
+    size_t slen, len = 0;
+    int rc = P2F_OK;
+
+    *torrent = NULL;
+    if (!b64)
+        return p2f_fail(c, P2F_ERR_PROTO, "the server sent no torrent for %s", remote);
+    slen = strlen(m->torrent_b64);
+    mbedtls_base64_decode(NULL, 0, &len, b64, slen);
+    *torrent = malloc(len ? len : 1);
+    if (!*torrent)
+        return P2F_ERR_NOMEM;
+    if (mbedtls_base64_decode(*torrent, len, &len, b64, slen) != 0)
+        rc = p2f_fail(c, P2F_ERR_PROTO, "bad torrent for %s", remote);
+    else if (p2f_torrent_parse(*torrent, len, t) != P2F_OK || t->length != m->length ||
+             t->piece_length > MAX_PIECE)
+        rc = p2f_fail(c, P2F_ERR_PROTO, "the torrent of %s cannot be used", remote);
+    if (rc != P2F_OK) {
+        free(*torrent);
+        *torrent = NULL;
+    }
+    return rc;
+}
+
 /* ---- Repair ----------------------------------------------------------- */
 
 #define REPAIR_TRIES 4                       /* per piece */
-#define REPAIR_MAX_PIECE (64 * 1024 * 1024)  /* the server uses up to 8 MiB */
 
 static void set_repair(run_state *s, int phase, uint32_t done, uint32_t total)
 {
@@ -498,7 +529,7 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
                      const uint8_t iv[16], run_state *s, size_t *fixed)
 {
     uint8_t *torrent = NULL, *buf = NULL;
-    size_t tlen = 0, i, nbad = 0, *bad = NULL;
+    size_t i, nbad = 0, *bad = NULL;
     p2f_torrent_layout t;
     FILE *f = NULL;
     char *pq = NULL;
@@ -506,26 +537,9 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
     int rc, idle;
 
     *fixed = 0;
-    if (!m->torrent_b64)
-        return p2f_fail(c, P2F_ERR_PROTO, "no torrent to repair %s", file->remote);
-    {
-        size_t slen = strlen(m->torrent_b64);
-        mbedtls_base64_decode(NULL, 0, &tlen, (const unsigned char *)m->torrent_b64, slen);
-        torrent = malloc(tlen ? tlen : 1);
-        if (!torrent)
-            return P2F_ERR_NOMEM;
-        if (mbedtls_base64_decode(torrent, tlen, &tlen,
-                                  (const unsigned char *)m->torrent_b64, slen) != 0) {
-            rc = p2f_fail(c, P2F_ERR_PROTO, "bad torrent for %s", file->remote);
-            goto out;
-        }
-    }
-    if (p2f_torrent_parse(torrent, tlen, &t) != P2F_OK || t.length != m->length ||
-        t.piece_length > REPAIR_MAX_PIECE) {
-        rc = p2f_fail(c, P2F_ERR_PROTO, "the torrent of %s cannot be used to repair it",
-                      file->remote);
-        goto out;
-    }
+    rc = load_layout(c, m, file->remote, &torrent, &t);
+    if (rc != P2F_OK)
+        return rc;
 
     buf = malloc((size_t)t.piece_length);
     bad = malloc((t.piece_count ? t.piece_count : 1) * sizeof(*bad));
@@ -993,5 +1007,152 @@ out:
     free(target);
     list_free(&files);
     p2f_keypair_free(&kp);
+    return rc;
+}
+
+/* ---- Reading a remote file piece by piece ------------------------------ */
+
+struct p2f_file {
+    char *raw_path;             /* "/api/raw?path=..." */
+    uint8_t key[32], iv[16];
+    uint8_t *torrent;           /* the bytes that layout points into */
+    p2f_torrent_layout layout;
+};
+
+int p2f_file_open(p2f_client *c, const char *remote,
+                  const p2f_download_opts *opts, p2f_file **out)
+{
+    static const p2f_download_opts defaults = { NULL, NULL, 1, 60000, 0, 0 };
+    char server_pub[256];
+    p2f_keypair kp;
+    file_meta meta;
+    run_state s;
+    p2f_file *f;
+    char *enc;
+    int rc;
+
+    if (!c || !remote || !out)
+        return P2F_ERR_ARG;
+    *out = NULL;
+    while (*remote == '/')
+        remote++;
+    if (!*remote)
+        return p2f_fail(c, P2F_ERR_ARG, "bad remote path");
+
+    rc = fetch_server_key(c, server_pub, sizeof(server_pub));
+    if (rc != P2F_OK)
+        return rc;
+    if (p2f_keypair_generate(&kp) != P2F_OK)
+        return p2f_fail(c, P2F_ERR_CRYPTO, "key generation failed");
+
+    memset(&meta, 0, sizeof(meta));
+    memset(&s, 0, sizeof(s));
+    s.opts = opts ? opts : &defaults;
+    s.prog.files_total = 1;
+    s.prog.current = remote;
+
+    f = calloc(1, sizeof(*f));
+    enc = p2f_urlencode(remote);
+    if (f && enc)
+        f->raw_path = malloc(strlen(enc) + 24);
+    if (!f || !f->raw_path) {
+        rc = P2F_ERR_NOMEM;
+        goto out;
+    }
+    sprintf(f->raw_path, "/api/raw?path=%s", enc);
+
+    rc = fetch_meta(c, remote, kp.pub_b64, &meta, &s);
+    if (rc != P2F_OK)
+        goto out;
+    if (p2f_unwrap_transfer_key(&kp, server_pub, meta.wrapped, f->key, f->iv) != P2F_OK) {
+        rc = p2f_fail(c, P2F_ERR_CRYPTO, "key unwrap failed for %s", remote);
+        goto out;
+    }
+    rc = load_layout(c, &meta, remote, &f->torrent, &f->layout);
+
+out:
+    if (rc == P2F_ERR_ABORT)
+        p2f_fail(c, rc, "stopped");
+    free(enc);
+    free(meta.torrent_b64);
+    p2f_keypair_free(&kp);
+    if (rc == P2F_OK)
+        *out = f;
+    else
+        p2f_file_close(f);
+    return rc;
+}
+
+void p2f_file_close(p2f_file *f)
+{
+    if (!f)
+        return;
+    free(f->raw_path);
+    free(f->torrent);
+    memset(f, 0, sizeof(*f));
+    free(f);
+}
+
+int64_t p2f_file_size(const p2f_file *f) { return f->layout.length; }
+int64_t p2f_file_piece_size(const p2f_file *f) { return f->layout.piece_length; }
+size_t p2f_file_piece_count(const p2f_file *f) { return f->layout.piece_count; }
+
+int p2f_file_fetch(p2f_client *c, const p2f_file *f, size_t first, size_t count,
+                   uint8_t *const *bufs, int idle_timeout_ms,
+                   p2f_piece_fn on_piece, void *user)
+{
+    const p2f_torrent_layout *t = &f->layout;
+    int64_t start, last_start;
+    size_t i, size;
+    p2f_http h;
+    int rc;
+
+    if (count == 0 || first >= t->piece_count || count > t->piece_count - first)
+        return p2f_fail(c, P2F_ERR_ARG, "no such piece");
+    p2f_torrent_piece(t, first, &start, &size);
+    p2f_torrent_piece(t, first + count - 1, &last_start, &size);
+
+    c->last_status = 0;
+    rc = p2f_http_get_range(c, f->raw_path, start, last_start + (int64_t)size - 1,
+                            idle_timeout_ms > 0 ? idle_timeout_ms : 60000, &h);
+    if (rc != P2F_OK)
+        return rc;
+    /* 206, or a 200 with the whole file when it starts at 0. */
+    if (h.status != 206 && !(h.status == 200 && start == 0)) {
+        c->last_status = h.status;
+        p2f_http_close(&h);
+        /* A busy server can be asked again; other answers are final. */
+        rc = h.status == 408 || h.status == 429 || h.status >= 500 ? P2F_ERR_NET
+                                                                   : P2F_ERR_HTTP;
+        return p2f_fail(c, rc, "webseed answered HTTP %d to a range request", h.status);
+    }
+
+    for (i = 0; i < count && rc == P2F_OK; i++) {
+        size_t index = first + i, got = 0;
+        p2f_torrent_piece(t, index, &start, &size);
+        while (got < size && rc == P2F_OK) {
+            size_t want = size - got > IO_BUF ? IO_BUF : size - got;
+            ssize_t n = p2f_http_read(&h, bufs[i] + got, want);
+            if (n <= 0) {
+                rc = p2f_fail(c, P2F_ERR_NET, "connection lost or stalled");
+                break;
+            }
+            got += (size_t)n;
+            if (on_piece && on_piece(user, index, (size_t)n, 0))
+                rc = P2F_ERR_ABORT;
+        }
+        if (rc != P2F_OK)
+            break;
+        if (!p2f_piece_matches(t, index, bufs[i], size))
+            rc = p2f_fail(c, P2F_ERR_CHECKSUM, "piece %lu failed its hash",
+                          (unsigned long)index);
+        else if (p2f_ctr_xor_at(f->key, f->iv, (uint64_t)start, bufs[i], size) != P2F_OK)
+            rc = p2f_fail(c, P2F_ERR_CRYPTO, "AES failed");
+        else if (on_piece && on_piece(user, index, 0, 1) && i + 1 < count)
+            rc = P2F_ERR_ABORT;
+    }
+    p2f_http_close(&h);
+    if (rc == P2F_ERR_ABORT)
+        p2f_fail(c, rc, "stopped");
     return rc;
 }

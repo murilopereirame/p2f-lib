@@ -234,6 +234,55 @@ int p2f_download_path(p2f_client *c, const char *remote,
                       const char *local_dir, const p2f_download_opts *opts,
                       char *out_local, size_t out_local_len);
 
+/* ---- Reading a remote file piece by piece ------------------------------ */
+/*
+ * Read any part of a remote file without saving it, for example to stream
+ * it to something else. The unit is a torrent piece (256 KiB to 8 MiB,
+ * larger for larger files): each one is checked against its hash and
+ * decrypted before it is given to you.
+ */
+typedef struct p2f_file p2f_file;
+
+/*
+ * Get what is needed to read the file: its key, size and piece hashes. Like
+ * a download it can wait for the server to prepare the file; opts (may be
+ * NULL) gives the progress callback and prepare_timeout_ms for that.
+ * P2F_ERR_PROTO if the server does not send piece hashes. Free it with
+ * p2f_file_close.
+ */
+int p2f_file_open(p2f_client *c, const char *remote,
+                  const p2f_download_opts *opts, p2f_file **out);
+void p2f_file_close(p2f_file *f);
+
+int64_t p2f_file_size(const p2f_file *f);
+/* The size of every piece but the last, which can be shorter. */
+int64_t p2f_file_piece_size(const p2f_file *f);
+size_t p2f_file_piece_count(const p2f_file *f);
+
+/*
+ * Called while p2f_file_fetch works: with bytes > 0 when that many more
+ * arrived for piece index (not checked yet), and once with ready = 1 when
+ * the piece is complete, checked and decrypted. Return non-zero to stop.
+ */
+typedef int (*p2f_piece_fn)(void *user, size_t index, size_t bytes, int ready);
+
+/*
+ * Fetch count pieces, from piece first on, with one request. bufs[i] gets
+ * piece first + i and has room for a whole piece. Until its ready call, a
+ * buffer holds data that must not be used.
+ *
+ * There are no retries here: after a retryable error (p2f_is_retryable;
+ * P2F_ERR_CHECKSUM means that a piece was damaged on the way) ask again
+ * for the pieces that were not ready.
+ *
+ * A p2f_file does not change after it is opened, so several threads can
+ * fetch from one file at the same time, each with its own p2f_client for
+ * the same server.
+ */
+int p2f_file_fetch(p2f_client *c, const p2f_file *f, size_t first, size_t count,
+                   uint8_t *const *bufs, int idle_timeout_ms,
+                   p2f_piece_fn on_piece, void *user);
+
 #ifdef __cplusplus
 }
 #endif

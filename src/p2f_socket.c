@@ -97,6 +97,19 @@ socklen_t p2f_addr_to_sockaddr(const p2f_addr *a, uint16_t port,
     return len;
 }
 
+/* The OpenOrbis (PS4) headers have the Linux numbers of these options; the
+ * kernel is FreeBSD and refuses them, so nothing would ever time out. */
+#if defined(__FreeBSD__)
+#undef SO_SNDTIMEO
+#undef SO_RCVTIMEO
+#undef SO_ERROR
+#undef SO_NOSIGPIPE
+#define SO_SNDTIMEO  0x1005
+#define SO_RCVTIMEO  0x1006
+#define SO_ERROR     0x1007
+#define SO_NOSIGPIPE 0x0800
+#endif
+
 /* ---- Connect ---------------------------------------------------------- */
 
 static int open_socket(const p2f_addr *a, int timeout_ms)
@@ -113,7 +126,7 @@ static int open_socket(const p2f_addr *a, int timeout_ms)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+#if defined(SO_NOSIGPIPE)
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     return fd;

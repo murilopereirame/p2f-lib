@@ -52,7 +52,7 @@ char *p2f_urlencode(const char *s)
 
 /* A write to a socket the server closed raises SIGPIPE, which ends the app
  * on Android and iOS. Linux (and Android) take a per-call flag; Apple
- * systems a socket option (set in p2f_socket.c). */
+ * systems and the consoles a socket option (set in p2f_socket.c). */
 #if defined(__linux__)
 #define P2F_SEND_FLAGS MSG_NOSIGNAL
 #else
