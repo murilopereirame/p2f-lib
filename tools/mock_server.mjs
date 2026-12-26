@@ -13,6 +13,8 @@
 //      TORRENT_FAIL=a,b,...  the first /api/torrent requests fail, in order:
 //                     drop (close the connection), 404html (a proxy page),
 //                     404json (the server's own 404), 503
+//      RAW_FAIL=N:a,b,...  after N /api/raw requests, the next ones fail, in
+//                     order: 404html, 404json, 503
 //      PIECE_LEN=N    torrent piece length (default 262144)
 //      RANGE_LOG=file append each /api/raw Range header (or "-") to file
 //      LISTEN=addr    the address to listen on (default 127.0.0.1)
@@ -33,6 +35,9 @@ let cutDone = false;
 const prepareMs = Number(process.env.PREPARE_MS ?? 0);
 const oldServer = process.env.OLD_SERVER === "1";
 const torrentFail = (process.env.TORRENT_FAIL ?? "").split(",").filter(Boolean);
+const [rawSkip, rawKinds] = (process.env.RAW_FAIL ?? "0:").split(":");
+const rawFail = rawKinds.split(",").filter(Boolean);
+let rawCount = 0;
 const prepareStart = new Map(); // path -> ms
 const pieceLen = Number(process.env.PIECE_LEN ?? 262144);
 const rangeLog = process.env.RANGE_LOG;
@@ -159,6 +164,12 @@ const handler = (req, res) => {
   if (url.pathname === "/api/raw") {
     const k = keysFor(rel, abs);
     if (rangeLog) fs.appendFileSync(rangeLog, `${req.headers.range ?? "-"}\n`);
+    const fail = rawCount++ >= Number(rawSkip) ? rawFail.shift() : undefined;
+    if (fail === "404json") return json(res, 404, { error: "no such file or directory" });
+    if (fail) {
+      res.writeHead(fail === "503" ? 503 : 404, { "Content-Type": "text/html" });
+      return res.end("<html>a page from the proxy</html>");
+    }
     let start = 0, end = st.size - 1;
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
     if (m && !ignoreRange) {

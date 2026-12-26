@@ -273,7 +273,8 @@ typedef int (*p2f_piece_fn)(void *user, size_t index, size_t bytes, int ready);
  *
  * There are no retries here: after a retryable error (p2f_is_retryable;
  * P2F_ERR_CHECKSUM means that a piece was damaged on the way) ask again
- * for the pieces that were not ready.
+ * for the pieces that were not ready. A 404 is retryable here, because the
+ * server had the file when it was opened: limit the number of tries.
  *
  * A p2f_file does not change after it is opened, so several threads can
  * fetch from one file at the same time, each with its own p2f_client for

@@ -253,6 +253,23 @@ out=$(timeout 10 $CLI $URL $TOKEN small.bin "$T/prep6" --abort-preparing 2>/dev/
 echo "$out" | grep -q "error -7" && ok "stop while preparing" || bad "stop while preparing ($out)"
 stop_server
 
+# R1. An error page in front of the file data can be asked again (-2); the
+#     server's own 404 is final for a download (-3).
+for k in "404html -2 proxy" "503 -2 proxy" "404json -3 no.such.file"; do
+  set -- $k
+  start_server RAW_FAIL=0:$1
+  out=$($CLI $URL $TOKEN small.bin "$T/raw-$1" 2>/dev/null)
+  echo "$out" | grep -q "error $2: .*$3" && ok "file data answered with $1" || bad "file data answered with $1 ($out)"
+  stop_server
+done
+
+# R2. Reading by pieces: every one of them can be asked again, also the 404.
+start_server RAW_FAIL=1:404html,404json,503
+out=$($CLI $URL $TOKEN "$F2" "$T/f1" --pieces 4 2>/dev/null)
+cmp "$SRC2" "$T/f1/pieces.out" && [ "$(echo "$out" | grep -c "^again: ")" = 3 ] \
+  && ok "pieces: errors in the middle are asked again" || bad "pieces: errors in the middle ($out)"
+stop_server
+
 # ---- HTTPS ----------------------------------------------------------------
 C="$T/certs"
 python3 -I tools/make_test_certs.py "$C"
