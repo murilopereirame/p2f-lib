@@ -181,6 +181,38 @@ out=$($CLI $URL $TOKEN "$F2" "$T/r10" --abort-at 0 2>/dev/null)
   && ok "stop, then heal on the next call" || bad "stop during repair ($out)"
 stop_server
 
+# ---- Reading a file piece by piece (p2f_file_fetch) ------------------------
+
+# F1. Several pieces per request, last ones first; the last piece is short.
+start_server RANGE_LOG="$LOG"
+: > "$LOG"; mkdir -p "$T/f1" "$T/f2" "$T/f3" "$T/f4"
+$CLI $URL $TOKEN "$F2" "$T/f1" --pieces 7 >/dev/null 2>&1; cmp "$SRC2" "$T/f1/pieces.out" && [ "$(bounded)" = 12 ] \
+  && ok "pieces: 80 pieces in 12 requests" || bad "pieces ($(bounded) requests)"
+$CLI $URL $TOKEN "$F1" "$T/f1" --pieces 2 >/dev/null 2>&1; cmp "$SRC1" "$T/f1/pieces.out" \
+  && ok "pieces: short last piece" || bad "pieces: short last piece"
+stop_server
+
+# F2. Damaged data is reported, not returned; asking again gets it.
+start_server CORRUPT_RANGES=1 PREPARE_MS=1500
+out=$($CLI $URL $TOKEN "$F2" "$T/f2" --pieces 4 2>/dev/null)
+cmp "$SRC2" "$T/f2/pieces.out" && echo "$out" | grep -q "again: piece .* failed its hash" \
+  && ok "pieces: damaged piece refused" || bad "pieces: damaged piece ($out)"
+stop_server
+
+# F3. The connection drops in the middle of a request.
+start_server CUT_AFTER=700000
+out=$($CLI $URL $TOKEN "$F2" "$T/f3" --pieces 4 2>/dev/null)
+cmp "$SRC2" "$T/f3/pieces.out" && echo "$out" | grep -q "again: connection lost" \
+  && ok "pieces: dropped connection" || bad "pieces: dropped connection ($out)"
+stop_server
+
+# F4. No piece hashes: refused.
+start_server NO_TORRENT=1
+out=$($CLI $URL $TOKEN "$F2" "$T/f4" --pieces 4 2>/dev/null)
+echo "$out" | grep -q "error -4: the server sent no torrent" \
+  && ok "pieces: no hashes, refused" || bad "pieces: no hashes ($out)"
+stop_server
+
 # ---- Large files: the server "prepares" a file before it has metadata ------
 # The real server reads and hashes a whole file before /api/torrent answers.
 # For a big file that is minutes; the client must wait it out, not fail.

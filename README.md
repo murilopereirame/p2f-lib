@@ -127,6 +127,14 @@ repair keeps the file, and the next call checks it again.
 `P2F_ERR_CHECKSUM` now means the repair could not fix the file (or
 `no_repair` is set, or the server sent no torrent); the file was removed.
 
+### Reading a file without saving it (`p2f_file`)
+
+`p2f_file_open` gets the key and piece hashes of one remote file, and
+`p2f_file_fetch` reads any of its pieces into memory. Each piece is checked
+against its hash and decrypted before you get it. Several threads can read
+from one open file, each with its own client. P2PS and P5F use it to feed a
+package to the console's installer while it downloads.
+
 ### Custom network (`p2f_net`)
 
 `p2f_client_set_net(c, &net)` sends the client's connections through your
