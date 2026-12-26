@@ -453,6 +453,41 @@ static int load_layout(p2f_client *c, const file_meta *m, const char *remote,
 
 #define REPAIR_TRIES 4                       /* per piece */
 
+/*
+ * /api/raw answered with an error status. Keep the status and the reason,
+ * close h, and return P2F_ERR_NET if asking again can help (the policy is
+ * p2f_retry_delay_ms), else P2F_ERR_HTTP.
+ */
+static int raw_refused(p2f_client *c, p2f_http *h, const char *what)
+{
+    char body[2048];
+    size_t used = 0;
+    int status = h->status, rc;
+    const cJSON *err;
+    cJSON *j;
+
+    while (used < sizeof(body) - 1) {
+        ssize_t n = p2f_http_read(h, body + used, sizeof(body) - 1 - used);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+    }
+    body[used] = '\0';
+    p2f_http_close(h);
+
+    j = cJSON_Parse(body);
+    err = cJSON_GetObjectItemCaseSensitive(j, "error");
+    rc = p2f_retry_delay_ms(status, cJSON_IsString(err), 1, 0) >= 0 ? P2F_ERR_NET
+                                                                  : P2F_ERR_HTTP;
+    c->last_status = status;
+    if (cJSON_IsString(err))
+        p2f_fail(c, rc, "%s HTTP %d: %s", what, status, err->valuestring);
+    else
+        p2f_fail(c, rc, "%s HTTP %d, not from peer-to-file itself (a proxy?)", what, status);
+    cJSON_Delete(j);
+    return rc;
+}
+
 static void set_repair(run_state *s, int phase, uint32_t done, uint32_t total)
 {
     s->prog.repair_phase = phase;
@@ -488,11 +523,8 @@ static int fetch_piece(p2f_client *c, const char *pq, const p2f_torrent_layout *
         status = h.status;
         /* 206, or a 200 with the whole file when the piece starts at 0. */
         if (status != 206 && !(status == 200 && start == 0)) {
-            p2f_http_close(&h);
-            c->last_status = status;
-            rc = p2f_fail(c, P2F_ERR_HTTP,
-                          "webseed answered HTTP %d to a range request", status);
-            if (status == 408 || status == 429 || status >= 500)
+            rc = raw_refused(c, &h, "a range request got");
+            if (rc == P2F_ERR_NET)
                 continue;
             return rc;
         }
@@ -764,11 +796,8 @@ static int download_file_meta(p2f_client *c, const remote_file *file,
         if (rc != P2F_OK)
             return rc;
     }
-    if (h.status < 200 || h.status > 299) {
-        c->last_status = h.status;
-        p2f_http_close(&h);
-        return p2f_fail(c, P2F_ERR_HTTP, "webseed returned HTTP %d", h.status);
-    }
+    if (h.status < 200 || h.status > 299)
+        return raw_refused(c, &h, "the download got");
     /* A range was asked for but the whole file came: start from zero. */
     if (block_start > 0 && h.status != 206) {
         block_start = 0;
@@ -1119,12 +1148,10 @@ int p2f_file_fetch(p2f_client *c, const p2f_file *f, size_t first, size_t count,
         return rc;
     /* 206, or a 200 with the whole file when it starts at 0. */
     if (h.status != 206 && !(h.status == 200 && start == 0)) {
-        c->last_status = h.status;
-        p2f_http_close(&h);
-        /* A busy server can be asked again; other answers are final. */
-        rc = h.status == 408 || h.status == 429 || h.status >= 500 ? P2F_ERR_NET
-                                                                   : P2F_ERR_HTTP;
-        return p2f_fail(c, rc, "webseed answered HTTP %d to a range request", h.status);
+        rc = raw_refused(c, &h, "a range request got");
+        /* The server had the file when it was opened. A 404 now can be a disk
+         * or network folder that is away for a moment, so ask again. */
+        return c->last_status == 404 ? P2F_ERR_NET : rc;
     }
 
     for (i = 0; i < count && rc == P2F_OK; i++) {
