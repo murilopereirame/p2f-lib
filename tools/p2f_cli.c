@@ -87,19 +87,25 @@ static int read_pieces(p2f_client *c, const char *remote, const char *dir, size_
     return rc;
 }
 
+static void print_log(void *user, const char *line)
+{
+    (void)user;
+    printf("log: %s\n", line);
+}
+
 int main(int argc, char **argv)
 {
     p2f_client *c;
     p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0 };
     char local[1024];
     const char *ca = NULL;
-    int rc, i, ls = 0, pieces = 0;
+    int rc, i, ls = 0, pieces = 0, log = 0;
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s <base_url> <token> <remote> <local_dir>"
                         " [--abort-at N] [--abort-preparing] [--prepare-timeout ms]"
                         " [--ls] [--ca file.pem] [--dns ip[:port]]"
-                        " [--no-repair] [--pieces N]\n", argv[0]);
+                        " [--no-repair] [--pieces N] [--log]\n", argv[0]);
         return 2;
     }
     for (i = 5; i < argc; i++) {
@@ -119,11 +125,15 @@ int main(int argc, char **argv)
             o.no_repair = 1;
         else if (strcmp(argv[i], "--pieces") == 0 && i + 1 < argc)
             pieces = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--log") == 0)
+            log = 1;
     }
     if (p2f_client_new(&c, argv[1], argv[2], 5000) != P2F_OK) {
         fprintf(stderr, "bad base url\n");
         return 2;
     }
+    if (log)
+        p2f_client_set_log(c, print_log, NULL);
     if (ca)
         p2f_client_set_ca_file(c, ca);
     if (ls) {

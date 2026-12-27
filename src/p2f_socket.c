@@ -50,6 +50,21 @@ int p2f_addr_parse(const char *text, p2f_addr *out)
     return 0;
 }
 
+void p2f_addr_format(const p2f_addr *a, uint16_t port, char *out, size_t len)
+{
+    const uint8_t *b = a->ip;
+    size_t n = 0;
+    int i;
+    if (a->family == 4) {
+        snprintf(out, len, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], port);
+        return;
+    }
+    for (i = 0; i < 16 && n < len; i += 2)
+        n += (size_t)snprintf(out + n, len - n, "%c%x", i ? ':' : '[', b[i] << 8 | b[i + 1]);
+    if (n < len)
+        snprintf(out + n, len - n, "]:%u", port);
+}
+
 int p2f_addr_from_sockaddr(const struct sockaddr *sa, p2f_addr *out)
 {
     memset(out, 0, sizeof(*out));
