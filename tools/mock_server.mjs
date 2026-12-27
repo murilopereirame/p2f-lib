@@ -167,7 +167,7 @@ const handler = (req, res) => {
     const fail = rawCount++ >= Number(rawSkip) ? rawFail.shift() : undefined;
     if (fail === "404json") return json(res, 404, { error: "no such file or directory" });
     if (fail) {
-      res.writeHead(fail === "503" ? 503 : 404, { "Content-Type": "text/html" });
+      res.writeHead(fail === "503" ? 503 : 404, { "Content-Type": "text/html", Server: "proxy/1.0" });
       return res.end("<html>a page from the proxy</html>");
     }
     let start = 0, end = st.size - 1;

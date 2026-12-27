@@ -482,8 +482,9 @@ static int raw_refused(p2f_client *c, p2f_http *h, const char *what)
     c->last_status = status;
     if (cJSON_IsString(err))
         p2f_fail(c, rc, "%s HTTP %d: %s", what, status, err->valuestring);
-    else
-        p2f_fail(c, rc, "%s HTTP %d, not from peer-to-file itself (a proxy?)", what, status);
+    else  /* say who it was, to find it */
+        p2f_fail(c, rc, "%s HTTP %d, not from peer-to-file itself but from %s (%s)", what, status,
+                 c->peer, c->server[0] ? c->server : "no server name");
     cJSON_Delete(j);
     return rc;
 }

@@ -158,6 +158,14 @@ typedef struct p2f_net {
 } p2f_net;
 void p2f_client_set_net(p2f_client *c, const p2f_net *net);
 
+/*
+ * A log of this client's requests, one line for each: what was asked, the
+ * answer, and the address and server that gave it. Never the token. It is
+ * called on the thread that makes the request. NULL turns it off.
+ */
+typedef void (*p2f_log_fn)(void *user, const char *line);
+void p2f_client_set_log(p2f_client *c, p2f_log_fn log, void *user);
+
 /* A text description of the last error on this client. */
 const char *p2f_last_error(const p2f_client *c);
 /* The HTTP status of the last P2F_ERR_HTTP, else 0. */

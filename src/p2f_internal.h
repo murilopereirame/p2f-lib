@@ -31,6 +31,8 @@ void p2f_resolve_prefer(const char *host, const p2f_addr *addr);
 
 /* Read "10.0.0.1", "2001:db8::1" or "fe80::1%2". Return 0 on success. */
 int p2f_addr_parse(const char *text, p2f_addr *out);
+/* "10.0.0.1:443" or "[2001:db8:0:0:0:0:0:1]:443" */
+void p2f_addr_format(const p2f_addr *a, uint16_t port, char *out, size_t len);
 int p2f_addr_from_sockaddr(const struct sockaddr *sa, p2f_addr *out);
 socklen_t p2f_addr_to_sockaddr(const p2f_addr *a, uint16_t port,
                                struct sockaddr_storage *out);
@@ -63,6 +65,11 @@ struct p2f_client {
     int have_session;
 
     const p2f_net *net;          /* NULL: system sockets */
+
+    p2f_log_fn log;
+    void *log_user;
+    /* Who answered the last request: "ip:port", and the Server header. */
+    char peer[80], server[64];
 };
 
 /* p2f_tls.c */

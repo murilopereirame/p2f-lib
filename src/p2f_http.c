@@ -276,6 +276,7 @@ static int open_connection(p2f_client *c, int timeout_ms, p2f_http *h)
             int nh = c->net->connect(c->net->ctx, &addrs[i], c->port,
                                      timeout_ms, why, sizeof(why));
             if (nh >= 0) {
+                p2f_addr_format(&addrs[i], c->port, c->peer, sizeof(c->peer));
                 h->net = c->net;
                 h->nh = nh;
                 return P2F_OK;
@@ -298,14 +299,15 @@ static int open_connection(p2f_client *c, int timeout_ms, p2f_http *h)
     if (h->fd < 0)
         return p2f_fail(c, P2F_ERR_NET, "cannot connect to %s:%u (errno %d)",
                         c->authority, c->port, err);
+    p2f_addr_format(&addrs[winner], c->port, c->peer, sizeof(c->peer));
     if (winner > 0)
         p2f_resolve_prefer(c->host, &addrs[winner]);
     return P2F_OK;
 }
 
-int p2f_http_get_range(p2f_client *c, const char *path_query,
-                       int64_t range_start, int64_t range_end,
-                       int timeout_ms, p2f_http *h)
+static int request(p2f_client *c, const char *path_query,
+                   int64_t range_start, int64_t range_end,
+                   int timeout_ms, p2f_http *h)
 {
     char req[4096], line[2048];
     int n;
@@ -381,7 +383,12 @@ int p2f_http_get_range(p2f_client *c, const char *path_query,
         else if (strcasecmp(line, "Transfer-Encoding") == 0 &&
                  strstr(val, "chunked"))
             h->chunked = 1;
-        else if (strcasecmp(line, "Retry-After") == 0) {
+        else if (strcasecmp(line, "Server") == 0) {
+            size_t i;
+            for (i = 0; val[i] && i + 1 < sizeof(c->server); i++)
+                c->server[i] = val[i] >= ' ' && val[i] < 127 ? val[i] : '?';
+            c->server[i] = '\0';
+        } else if (strcasecmp(line, "Retry-After") == 0) {
             /* Only the delay-seconds form; an HTTP date is ignored. */
             long sec = strtol(val, NULL, 10);
             if (sec > 0 && sec < 3600)
@@ -398,6 +405,34 @@ int p2f_http_get_range(p2f_client *c, const char *path_query,
     if (h->status == 204 || h->status == 304 || h->content_length == 0)
         h->eof = 1;
     return P2F_OK;
+}
+
+int p2f_http_get_range(p2f_client *c, const char *path_query,
+                       int64_t range_start, int64_t range_end,
+                       int timeout_ms, p2f_http *h)
+{
+    uint64_t began = p2f_platform_now_ms();
+    char range[64] = "", line[1024];
+    int rc;
+
+    c->peer[0] = c->server[0] = '\0';
+    rc = request(c, path_query, range_start, range_end, timeout_ms, h);
+    if (!c->log)
+        return rc;
+    if (range_start >= 0 && range_end >= range_start)
+        snprintf(range, sizeof(range), " bytes %lld-%lld", (long long)range_start,
+                 (long long)range_end);
+    else if (range_start > 0)
+        snprintf(range, sizeof(range), " bytes %lld-", (long long)range_start);
+    if (rc == P2F_OK)
+        snprintf(line, sizeof(line), "GET %.300s%s: HTTP %d from %s (%s) in %u ms", path_query, range,
+                 h->status, c->peer, c->server[0] ? c->server : "no server name",
+                 (unsigned)(p2f_platform_now_ms() - began));
+    else
+        snprintf(line, sizeof(line), "GET %.300s%s: %.300s, from %s in %u ms", path_query, range, c->err,
+                 c->peer[0] ? c->peer : "nobody", (unsigned)(p2f_platform_now_ms() - began));
+    c->log(c->log_user, line);
+    return rc;
 }
 
 ssize_t p2f_http_read(p2f_http *h, void *out, size_t n)

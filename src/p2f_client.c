@@ -165,6 +165,14 @@ void p2f_client_set_net(p2f_client *c, const p2f_net *net)
                      ? net : NULL;
 }
 
+void p2f_client_set_log(p2f_client *c, p2f_log_fn log, void *user)
+{
+    if (c) {
+        c->log = log;
+        c->log_user = user;
+    }
+}
+
 int p2f_client_set_ca_file(p2f_client *c, const char *pem_path)
 {
     char *dup;

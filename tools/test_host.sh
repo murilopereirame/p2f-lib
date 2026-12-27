@@ -255,7 +255,7 @@ stop_server
 
 # R1. An error page in front of the file data can be asked again (-2); the
 #     server's own 404 is final for a download (-3).
-for k in "404html -2 proxy" "503 -2 proxy" "404json -3 no.such.file"; do
+for k in "404html -2 from.127.0.0.1:$PORT..proxy/1.0" "503 -2 proxy/1.0" "404json -3 no.such.file"; do
   set -- $k
   start_server RAW_FAIL=0:$1
   out=$($CLI $URL $TOKEN small.bin "$T/raw-$1" 2>/dev/null)
@@ -269,6 +269,17 @@ out=$($CLI $URL $TOKEN "$F2" "$T/f1" --pieces 4 2>/dev/null)
 cmp "$SRC2" "$T/f1/pieces.out" && [ "$(echo "$out" | grep -c "^again: ")" = 3 ] \
   && ok "pieces: errors in the middle are asked again" || bad "pieces: errors in the middle ($out)"
 stop_server
+
+# R3. The log names every request and who answered it, and no secrets.
+mkdir -p "$T/raw-log"
+start_server RAW_FAIL=0:404html
+out=$($CLI $URL $TOKEN small.bin "$T/raw-log" --pieces 1 --log 2>/dev/null)
+echo "$out" | grep -qE "^log: GET /api/raw\?path=small.bin bytes 0-36: HTTP 404 from 127.0.0.1:$PORT \(proxy/1.0\) in [0-9]+ ms" \
+  && echo "$out" | grep -q "^log: GET /api/raw.*HTTP 206" && ! echo "$out" | grep -q $TOKEN \
+  && ok "log of the requests" || bad "log of the requests ($out)"
+stop_server
+out=$($CLI $URL $TOKEN small.bin "$T/raw-log" --log 2>/dev/null)
+echo "$out" | grep -q "^log: GET .*cannot connect .* from nobody" && ok "log of a server that is away" || bad "log of a server that is away ($out)"
 
 # ---- HTTPS ----------------------------------------------------------------
 C="$T/certs"
