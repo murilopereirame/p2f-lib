@@ -128,4 +128,8 @@ int p2f_get_raw(p2f_client *c, const char *path_query, int timeout_ms,
 /* Percent-encode like JavaScript encodeURIComponent. Caller frees. */
 char *p2f_urlencode(const char *s);
 
+/* endpoint + "?path=...", and "&mount=..." if remote names a mount. The
+ * caller frees it. NULL: out of memory. */
+char *p2f_remote_query(const char *endpoint, const char *remote);
+
 #endif

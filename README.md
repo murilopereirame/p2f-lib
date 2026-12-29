@@ -66,7 +66,7 @@ What the library does:
 ```sh
 scripts/fetch_deps.sh                 # mbedTLS 3.6.2, cJSON 1.7.19 -> third_party/
 make                                  # desktop: build/host/libp2f.a + p2f-cli
-make test                             # desktop build + 45 end-to-end tests (Node 20+, python3-cryptography)
+make test                             # desktop build + 65 end-to-end tests (Node 20+, python3-cryptography)
 
 scripts/install_toolchains.sh ps4 wasm android   # OpenOrbis v0.5.2, wasi-sdk 25, NDK r27c -> toolchains/
 export OO_PS4_TOOLCHAIN=$PWD/toolchains/PS4Toolchain WASI_SDK_PATH=$PWD/toolchains/wasi-sdk
@@ -126,6 +126,24 @@ non-zero from the callback to stop; a stop or a network error during a
 repair keeps the file, and the next call checks it again.
 `P2F_ERR_CHECKSUM` now means the repair could not fix the file (or
 `no_repair` is set, or the server sent no torrent); the file was removed.
+
+### Mounts
+
+A server can share several folders ("mounts"). `p2f_mounts` lists the ones
+that the token can reach. A plain remote path is in the server's default
+mount; `mount://<name>/<path>` is in another one, in every function that
+takes a remote path. Take the start of the path from `p2f_mount.path`: it is
+right for every name.
+
+```c
+p2f_mount *m;
+size_t n;
+if (p2f_mounts(c, &m, &n) == P2F_OK) {
+    /* m[i].name to show, m[i].path to list; m[i].is_start: open it first */
+    p2f_mounts_free(m, n);
+}
+p2f_download_path(c, "mount://Movies/2024/Film.mkv", "/data", NULL, NULL, 0);
+```
 
 ### Reading a file without saving it (`p2f_file`)
 
