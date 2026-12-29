@@ -355,6 +355,48 @@ out=$(timeout 20 $CLI http://localhost:$PORT $TOKEN small.bin "$T/tls12" 2>/dev/
 [ $rc -ne 124 ] && [ $rc -ne 0 ] && ok "http to https port fails ($out)" || bad "http to https port (rc $rc)"
 stop_server
 
+# 25. Mounts: the same path in three of them, a name with a space, one that
+#     is all digits (the server reads that as an id), and one of dots.
+mkdir -p "$T/m2/dir/sub" "$T/m3" "$T/m4"
+for m in m2 m3 m4; do head -c 300000 /dev/urandom > "$T/$m/small.bin"; done
+head -c 2000000 /dev/urandom > "$T/m2/dir/sub/a & b.bin"
+M="MOUNTS=Games SSD=$T/m2,1=$T/m3,..=$T/m4"
+start_server "$M"
+out=$($CLI $URL $TOKEN x x --mounts 2>/dev/null)
+[ "$out" = "$(printf 'default\t\tdefault start\nGames SSD\tmount://Games SSD\t\n1\tmount://3\t\n..\tmount://4\t')" ] \
+  && ok "list the mounts" || bad "list the mounts ($out)"
+$CLI $URL $TOKEN "mount://Games SSD" x --ls 2>/dev/null | grep -q "dir" && ok "list a mount" || bad "list a mount"
+$CLI $URL $TOKEN "mount://Games SSD/dir/" x --ls 2>/dev/null | grep -q "sub" && ok "list a folder in a mount" || bad "list a folder in a mount"
+for m in "=root" "mount://Games SSD/=m2" "mount://3/=m3" "mount://4/=m4"; do
+  $CLI $URL $TOKEN "${m%=*}small.bin" "$T/out25/${m##*=}" >/dev/null 2>&1 \
+    && cmp "$T/${m##*=}/small.bin" "$T/out25/${m##*=}/small.bin" \
+    && ok "a file from ${m##*=}" || bad "a file from ${m##*=}"
+done
+$CLI $URL $TOKEN "mount://Games SSD/dir" "$T/out25" >/dev/null 2>&1 && diff -r "$T/m2/dir" "$T/out25/dir" \
+  && ok "a folder from a mount" || bad "a folder from a mount"
+flip "$T/out25/dir/sub/a & b.bin" 1000000
+out=$($CLI $URL $TOKEN "mount://Games SSD/dir" "$T/out25" 2>/dev/null)
+echo "$out" | grep -q "repaired 1 pieces" && diff -r "$T/m2/dir" "$T/out25/dir" \
+  && ok "repair a file from a mount" || bad "repair a file from a mount ($out)"
+$CLI $URL $TOKEN "mount://Games SSD/dir/sub/a & b.bin" "$T/out25" --pieces 2 >/dev/null 2>&1 \
+  && cmp "$T/m2/dir/sub/a & b.bin" "$T/out25/pieces.out" && ok "pieces from a mount" || bad "pieces from a mount"
+out=$($CLI $URL $TOKEN "mount://Games SSD" "$T/out25b" 2>/dev/null)
+echo "$out" | grep -q "bad remote path" && ok "a whole mount is refused" || bad "a whole mount ($out)"
+out=$($CLI $URL $TOKEN "mount://nope/small.bin" "$T/out25b" 2>/dev/null)
+echo "$out" | grep -q "no such mount\|not found" && [ ! -e "$T/out25b" ] && ok "an unknown mount" || bad "an unknown mount ($out)"
+stop_server
+start_server "$M" USER_MOUNT=3
+$CLI $URL $TOKEN x x --mounts 2>/dev/null | grep -q "mount://3.start$" && ok "the mount set for the user" || bad "the mount set for the user"
+stop_server
+start_server "$M" DENY_DEFAULT=1
+out=$($CLI $URL $TOKEN x x --mounts 2>/dev/null)
+echo "$out" | head -1 | grep -q "^Games SSD.*start$" && ok "no access to the default mount" || bad "no access to the default mount ($out)"
+stop_server
+start_server NO_MOUNTS=1
+out=$($CLI $URL $TOKEN x x --mounts 2>/dev/null)
+echo "$out" | grep -q "404" && ok "a server without mounts" || bad "a server without mounts ($out)"
+stop_server
+
 rm -rf "$T"
 echo "$PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

@@ -3,6 +3,8 @@
  *   p2f-cli <base_url> <token> <remote_path> <local_dir> [--abort-at N]
  *           [--abort-preparing] [--prepare-timeout ms] [--ls] [--ca file.pem]
  *           [--dns ip[:port]] [--no-repair]   (IPv6: [::1]:53)
+ *           [--mounts]     list the mounts; the remote path of a file in one
+ *                          is mount://<name>/<path>
  *           [--pieces N]   read the file with p2f_file_fetch, N pieces per
  *                          request, last ones first, into local_dir/pieces.out
  * With a repair, it prints "repaired N pieces" (the tests read this).
@@ -99,13 +101,13 @@ int main(int argc, char **argv)
     p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0 };
     char local[1024];
     const char *ca = NULL;
-    int rc, i, ls = 0, pieces = 0, log = 0;
+    int rc, i, ls = 0, mounts = 0, pieces = 0, log = 0;
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s <base_url> <token> <remote> <local_dir>"
                         " [--abort-at N] [--abort-preparing] [--prepare-timeout ms]"
                         " [--ls] [--ca file.pem] [--dns ip[:port]]"
-                        " [--no-repair] [--pieces N] [--log]\n", argv[0]);
+                        " [--no-repair] [--mounts] [--pieces N] [--log]\n", argv[0]);
         return 2;
     }
     for (i = 5; i < argc; i++) {
@@ -117,6 +119,8 @@ int main(int argc, char **argv)
             o.prepare_timeout_ms = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ls") == 0)
             ls = 1;
+        else if (strcmp(argv[i], "--mounts") == 0)
+            mounts = 1;
         else if (strcmp(argv[i], "--ca") == 0 && i + 1 < argc)
             ca = argv[++i];
         else if (strcmp(argv[i], "--dns") == 0 && i + 1 < argc)
@@ -136,7 +140,17 @@ int main(int argc, char **argv)
         p2f_client_set_log(c, print_log, NULL);
     if (ca)
         p2f_client_set_ca_file(c, ca);
-    if (ls) {
+    if (mounts) {
+        p2f_mount *m;
+        size_t n, k;
+        rc = p2f_mounts(c, &m, &n);
+        if (rc == P2F_OK) {
+            for (k = 0; k < n; k++)
+                printf("%s\t%s\t%s%s\n", m[k].name, m[k].path, m[k].is_default ? "default " : "",
+                       m[k].is_start ? "start" : "");
+            p2f_mounts_free(m, n);
+        }
+    } else if (ls) {
         p2f_entry *e;
         size_t n, k;
         rc = p2f_list(c, argv[3], &e, &n);

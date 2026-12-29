@@ -241,10 +241,153 @@ int p2f_get_raw(p2f_client *c, const char *path_query, int timeout_ms,
     return P2F_OK;
 }
 
+/* ---- Mounts ----------------------------------------------------------- */
+
+size_t p2f_mount_len(const char *remote)
+{
+    const size_t n = sizeof(P2F_MOUNT_PREFIX) - 1;
+    /* A listing never gives a path with "//" in it, so this is no folder. */
+    if (strncmp(remote, P2F_MOUNT_PREFIX, n) != 0)
+        return 0;
+    return n + strcspn(remote + n, "/");
+}
+
+char *p2f_remote_query(const char *endpoint, const char *remote)
+{
+    const size_t n = sizeof(P2F_MOUNT_PREFIX) - 1;
+    size_t len = p2f_mount_len(remote);
+    char *path, *mount = NULL, *name, *out = NULL;
+
+    path = p2f_urlencode(remote + len + (len && remote[len] == '/'));
+    if (len) {
+        name = malloc(len - n + 1);
+        if (name) {
+            memcpy(name, remote + n, len - n);
+            name[len - n] = '\0';
+            mount = p2f_urlencode(name);
+            free(name);
+        }
+    }
+    if (path && (!len || mount)) {
+        size_t size = strlen(endpoint) + strlen(path) + (mount ? strlen(mount) : 0) + 16;
+        out = malloc(size);
+        if (out)
+            snprintf(out, size, "%s?path=%s%s%s", endpoint, path,
+                     mount ? "&mount=" : "", mount ? mount : "");
+    }
+    free(path);
+    free(mount);
+    return out;
+}
+
+/* Can the name be used in a path? The server reads digits as an id first, a
+ * name of dots looks like "..", and a "/" would end it. */
+static int plain_name(const char *s)
+{
+    return s[strspn(s, "0123456789")] && s[strspn(s, ".")] && !strchr(s, '/');
+}
+
+/* The mount that the server's admin set for this user; 0: none. */
+static double user_mount(p2f_client *c)
+{
+    char *body = NULL;
+    double id = 0;
+    if (p2f_get_json(c, "/api/me", &body) == P2F_OK) {
+        cJSON *j = cJSON_Parse(body);
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "defaultMountId");
+        if (cJSON_IsNumber(v))
+            id = v->valuedouble;
+        cJSON_Delete(j);
+    }
+    free(body);
+    return id;
+}
+
+int p2f_mounts(p2f_client *c, p2f_mount **mounts, size_t *count)
+{
+    char *body = NULL;
+    cJSON *j;
+    const cJSON *arr, *it;
+    p2f_mount *list;
+    size_t n = 0, start = 0;
+    double mine;
+    int rc, found = 0;
+
+    *mounts = NULL;
+    *count = 0;
+    rc = p2f_get_json(c, "/api/mounts", &body);
+    if (rc != P2F_OK)
+        return rc;
+    j = cJSON_Parse(body);
+    free(body);
+    arr = cJSON_GetObjectItemCaseSensitive(j, "mounts");
+    if (!cJSON_IsArray(arr)) {
+        cJSON_Delete(j);
+        return p2f_fail(c, P2F_ERR_PROTO, "the answer has no mounts");
+    }
+    list = calloc((size_t)cJSON_GetArraySize(arr) + 1, sizeof(*list));
+    if (!list) {
+        cJSON_Delete(j);
+        return P2F_ERR_NOMEM;
+    }
+    /* Only a choice between several needs the user's own. */
+    mine = cJSON_GetArraySize(arr) > 1 ? user_mount(c) : 0;
+    cJSON_ArrayForEach(it, arr) {
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(it, "name");
+        p2f_mount *m = &list[n];
+        size_t size;
+        if (!cJSON_IsNumber(id) || !cJSON_IsString(name) || !name->valuestring[0])
+            continue;
+        m->is_default = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "isDefault"));
+        size = strlen(name->valuestring) + 48;
+        m->name = strdup(name->valuestring);
+        m->path = malloc(size);
+        n++;
+        if (!m->name || !m->path) {
+            p2f_mounts_free(list, n);
+            cJSON_Delete(j);
+            return P2F_ERR_NOMEM;
+        }
+        if (m->is_default)
+            m->path[0] = '\0';
+        else if (plain_name(m->name))
+            snprintf(m->path, size, P2F_MOUNT_PREFIX "%s", m->name);
+        else
+            snprintf(m->path, size, P2F_MOUNT_PREFIX "%.0f", id->valuedouble);
+        if (mine > 0 && id->valuedouble == mine) {
+            start = n - 1;
+            found = 1;
+        } else if (m->is_default && !found) {
+            start = n - 1;
+        }
+    }
+    cJSON_Delete(j);
+    if (n)
+        list[start].is_start = 1;
+    *mounts = list;
+    *count = n;
+    return P2F_OK;
+}
+
+void p2f_mounts_free(p2f_mount *mounts, size_t count)
+{
+    size_t i;
+    if (!mounts)
+        return;
+    for (i = 0; i < count; i++) {
+        free(mounts[i].name);
+        free(mounts[i].path);
+    }
+    free(mounts);
+}
+
+/* ---- Listing ---------------------------------------------------------- */
+
 int p2f_list(p2f_client *c, const char *path, p2f_entry **entries,
              size_t *count)
 {
-    char *enc, *body = NULL, *pq;
+    char *body = NULL, *pq;
     cJSON *j, *arr, *it;
     p2f_entry *list;
     size_t n = 0, i = 0;
@@ -252,16 +395,9 @@ int p2f_list(p2f_client *c, const char *path, p2f_entry **entries,
 
     *entries = NULL;
     *count = 0;
-    enc = p2f_urlencode(path ? path : "");
-    if (!enc)
+    pq = p2f_remote_query("/api/list", path ? path : "");
+    if (!pq)
         return P2F_ERR_NOMEM;
-    pq = malloc(strlen(enc) + 32);
-    if (!pq) {
-        free(enc);
-        return P2F_ERR_NOMEM;
-    }
-    sprintf(pq, "/api/list?path=%s", enc);
-    free(enc);
     rc = p2f_get_json(c, pq, &body);
     free(pq);
     if (rc != P2F_OK)

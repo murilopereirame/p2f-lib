@@ -22,6 +22,11 @@
 //      NO_TORRENT=1   send no torrentBase64 (an old server: no repair)
 //      CORRUPT_RANGES=N  the first N bounded range answers have one byte
 //                     flipped (bad data on the wire)
+//      MOUNTS=name=dir,...  more mounts, with the ids 2, 3, ... (the root is
+//                     mount 1, "default")
+//      USER_MOUNT=id  the mount set for this user
+//      DENY_DEFAULT=1 this user cannot reach the default mount
+//      NO_MOUNTS=1    a server from before mounts
 import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
@@ -64,17 +69,17 @@ function makeTorrent(name, cipher) {
   ]);
 }
 
-function keysFor(rel, abs) {
-  if (!fileKeys.has(rel)) {
+function keysFor(abs) {
+  if (!fileKeys.has(abs)) {
     const plain = fs.readFileSync(abs);
     const sha = crypto.createHash("sha256").update(plain).digest("hex");
     const key = crypto.randomBytes(32), iv = crypto.randomBytes(16);
     const c = crypto.createCipheriv("aes-256-ctr", key, iv);
     const cipher = Buffer.concat([c.update(plain), c.final()]);
     const torrent = makeTorrent(path.basename(abs), cipher).toString("base64");
-    fileKeys.set(rel, { key, iv, sha, torrent });
+    fileKeys.set(abs, { key, iv, sha, torrent });
   }
-  return fileKeys.get(rel);
+  return fileKeys.get(abs);
 }
 
 function ctrCounter(iv, blockIndex) {
@@ -106,9 +111,21 @@ function json(res, status, obj) {
   res.end(s.slice(mid));
 }
 
-function resolve(rel) {
-  const abs = path.resolve(root, rel || ".");
-  if (!abs.startsWith(path.resolve(root))) return null;
+const mounts = [{ id: 1, name: "default", dir: root, isDefault: true },
+  ...(process.env.MOUNTS ?? "").split(",").filter(Boolean).map((m, i) => (
+    { id: i + 2, name: m.slice(0, m.indexOf("=")), dir: m.slice(m.indexOf("=") + 1), isDefault: false }))];
+const reachable = mounts.filter((m) => !(m.isDefault && process.env.DENY_DEFAULT === "1"));
+const noMounts = process.env.NO_MOUNTS === "1";
+
+// As the real server: an id, else a name; none is the default mount.
+function mountOf(param) {
+  if (!param || noMounts) return mounts[0];
+  return (/^\d+$/.test(param) && mounts.find((m) => m.id === Number(param))) || mounts.find((m) => m.name === param);
+}
+
+function resolve(top, rel) {
+  const abs = path.resolve(top, rel || ".");
+  if (!abs.startsWith(path.resolve(top))) return null;
   return abs;
 }
 
@@ -117,12 +134,21 @@ const handler = (req, res) => {
   const url = new URL(req.url, "http://x");
   if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, { error: "unauthorized" });
   const rel = url.searchParams.get("path") ?? "";
-  const abs = resolve(rel);
-
   if (url.pathname === "/api/info") {
     return json(res, 200, { name: "mock", version: "0", webrtcSeeding: false, ecdhPublicKey: serverPub,
       auth: { required: true, needsSetup: false, authenticated: true } });
   }
+  if (url.pathname === "/api/mounts" && !noMounts) {
+    return json(res, 200, { mounts: reachable.map(({ id, name, isDefault }) => ({ id, name, isDefault })) });
+  }
+  if (url.pathname === "/api/me") {
+    return json(res, 200, { username: "mock", role: "user", defaultMountId: Number(process.env.USER_MOUNT) || null });
+  }
+  if (url.pathname === "/api/mounts") return json(res, 404, { error: "no route" });
+  const mount = mountOf(url.searchParams.get("mount"));
+  if (!mount) return json(res, 404, { error: "no such mount" });
+  if (!reachable.includes(mount)) return json(res, 403, { error: "no access to this mount" });
+  const abs = resolve(mount.dir, rel);
   if (!abs || !fs.existsSync(abs)) return json(res, 404, { error: "not found" });
   const st = fs.statSync(abs);
 
@@ -145,8 +171,8 @@ const handler = (req, res) => {
     if (fail === "503") return json(res, 503, { error: "busy" });
     if (!st.isFile()) return json(res, 400, { error: "not a file" });
     if (prepareMs > 0) {
-      if (!prepareStart.has(rel)) prepareStart.set(rel, Date.now());
-      const left = prepareStart.get(rel) + prepareMs - Date.now();
+      if (!prepareStart.has(abs)) prepareStart.set(abs, Date.now());
+      const left = prepareStart.get(abs) + prepareMs - Date.now();
       if (left > 0) {
         if (url.searchParams.get("async") === "1" && !oldServer) {
           res.setHeader("Retry-After", "1");
@@ -156,13 +182,13 @@ const handler = (req, res) => {
         return setTimeout(() => handler(Object.assign(req, {}), res), left + 5);
       }
     }
-    const k = keysFor(rel, abs);
+    const k = keysFor(abs);
     return json(res, 200, { name: path.basename(abs), length: st.size, infoHash: "x", pieceLength: 16384,
       announce: [], webseed: "", magnet: "", torrentBase64: noTorrent ? "" : k.torrent,
       encKeyWrapped: wrap(url.searchParams.get("ck"), Buffer.concat([k.key, k.iv])), plainSha256: k.sha });
   }
   if (url.pathname === "/api/raw") {
-    const k = keysFor(rel, abs);
+    const k = keysFor(abs);
     if (rangeLog) fs.appendFileSync(rangeLog, `${req.headers.range ?? "-"}\n`);
     const fail = rawCount++ >= Number(rawSkip) ? rawFail.shift() : undefined;
     if (fail === "404json") return json(res, 404, { error: "no such file or directory" });

@@ -330,24 +330,22 @@ static int parse_meta(p2f_client *c, const char *remote, const char *body,
 static int fetch_meta(p2f_client *c, const char *remote, const char *ck,
                       file_meta *m, run_state *s)
 {
-    char *p_enc, *ck_enc, *pq, *body = NULL;
+    char *query, *ck_enc, *pq, *body = NULL;
     int rc, status, retry_after, fails = 0;
     int timeout = c->timeout_ms > META_REQUEST_TIMEOUT_MS
                       ? c->timeout_ms : META_REQUEST_TIMEOUT_MS;
     uint64_t t0 = p2f_platform_now_ms();
     int limit = s->opts->prepare_timeout_ms;
 
-    p_enc = p2f_urlencode(remote);
+    query = p2f_remote_query("/api/torrent", remote);
     ck_enc = p2f_urlencode(ck);
-    pq = (p_enc && ck_enc) ? malloc(strlen(p_enc) + strlen(ck_enc) + 48) : NULL;
-    if (!pq) {
-        free(p_enc);
-        free(ck_enc);
-        return P2F_ERR_NOMEM;
-    }
-    sprintf(pq, "/api/torrent?path=%s&ck=%s&async=1", p_enc, ck_enc);
-    free(p_enc);
+    pq = (query && ck_enc) ? malloc(strlen(query) + strlen(ck_enc) + 16) : NULL;
+    if (pq)
+        sprintf(pq, "%s&ck=%s&async=1", query, ck_enc);
+    free(query);
     free(ck_enc);
+    if (!pq)
+        return P2F_ERR_NOMEM;
 
     for (;;) {
         cJSON *j;
@@ -617,15 +615,11 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
 
     /* 2. Fetch those again, check, decrypt, write in place. */
     if (nbad > 0) {
-        char *enc = p2f_urlencode(file->remote);
-        pq = enc ? malloc(strlen(enc) + 24) : NULL;
+        pq = p2f_remote_query("/api/raw", file->remote);
         if (!pq) {
-            free(enc);
             rc = P2F_ERR_NOMEM;
             goto out;
         }
-        sprintf(pq, "/api/raw?path=%s", enc);
-        free(enc);
         idle = s->opts->idle_timeout_ms > 0 ? s->opts->idle_timeout_ms : 60000;
         set_repair(s, P2F_REPAIR_FETCHING, 0, (uint32_t)nbad);
         if (report(s)) {
@@ -783,14 +777,9 @@ static int download_file_meta(p2f_client *c, const remote_file *file,
 
     idle = s->opts->idle_timeout_ms > 0 ? s->opts->idle_timeout_ms : 60000;
     {
-        char *enc = p2f_urlencode(file->remote);
-        char *pq = enc ? malloc(strlen(enc) + 24) : NULL;
-        if (!pq) {
-            free(enc);
+        char *pq = p2f_remote_query("/api/raw", file->remote);
+        if (!pq)
             return P2F_ERR_NOMEM;
-        }
-        sprintf(pq, "/api/raw?path=%s", enc);
-        free(enc);
         c->last_status = 0;
         rc = p2f_http_get(c, pq, block_start, idle, &h);
         free(pq);
@@ -974,7 +963,8 @@ int p2f_download_path(p2f_client *c, const char *remote, const char *local_dir,
     n = strlen(remote);
     while (n > 0 && remote[n - 1] == '/')
         n--;
-    if (n == 0 || n >= sizeof(remote_clean))
+    /* A whole mount is not one thing to save, as the shared root is not. */
+    if (n <= p2f_mount_len(remote) || n >= sizeof(remote_clean))
         return p2f_fail(c, P2F_ERR_ARG, "bad remote path");
     memcpy(remote_clean, remote, n);
     remote_clean[n] = '\0';
@@ -1043,7 +1033,7 @@ out:
 /* ---- Reading a remote file piece by piece ------------------------------ */
 
 struct p2f_file {
-    char *raw_path;             /* "/api/raw?path=..." */
+    char *raw_path;             /* "/api/raw?path=...", perhaps with &mount= */
     uint8_t key[32], iv[16];
     uint8_t *torrent;           /* the bytes that layout points into */
     p2f_torrent_layout layout;
@@ -1058,7 +1048,6 @@ int p2f_file_open(p2f_client *c, const char *remote,
     file_meta meta;
     run_state s;
     p2f_file *f;
-    char *enc;
     int rc;
 
     if (!c || !remote || !out)
@@ -1066,7 +1055,7 @@ int p2f_file_open(p2f_client *c, const char *remote,
     *out = NULL;
     while (*remote == '/')
         remote++;
-    if (!*remote)
+    if (!remote[p2f_mount_len(remote)])
         return p2f_fail(c, P2F_ERR_ARG, "bad remote path");
 
     rc = fetch_server_key(c, server_pub, sizeof(server_pub));
@@ -1082,15 +1071,12 @@ int p2f_file_open(p2f_client *c, const char *remote,
     s.prog.current = remote;
 
     f = calloc(1, sizeof(*f));
-    enc = p2f_urlencode(remote);
-    if (f && enc)
-        f->raw_path = malloc(strlen(enc) + 24);
+    if (f)
+        f->raw_path = p2f_remote_query("/api/raw", remote);
     if (!f || !f->raw_path) {
         rc = P2F_ERR_NOMEM;
         goto out;
     }
-    sprintf(f->raw_path, "/api/raw?path=%s", enc);
-
     rc = fetch_meta(c, remote, kp.pub_b64, &meta, &s);
     if (rc != P2F_OK)
         goto out;
@@ -1103,7 +1089,6 @@ int p2f_file_open(p2f_client *c, const char *remote,
 out:
     if (rc == P2F_ERR_ABORT)
         p2f_fail(c, rc, "stopped");
-    free(enc);
     free(meta.torrent_b64);
     p2f_keypair_free(&kp);
     if (rc == P2F_OK)

@@ -171,6 +171,35 @@ const char *p2f_last_error(const p2f_client *c);
 /* The HTTP status of the last P2F_ERR_HTTP, else 0. */
 int p2f_last_status(const p2f_client *c);
 
+/* ---- Mounts ----------------------------------------------------------- */
+/*
+ * A server can share several folders ("mounts"). One of them is its default
+ * mount: a plain remote path ("games/a.pkg") is in that one. To reach
+ * another one, put its name in front: "mount://Movies/2024/a.mkv", or
+ * "mount://Movies" for its top folder. Every function here that takes a
+ * remote path takes both forms.
+ */
+#define P2F_MOUNT_PREFIX "mount://"
+
+typedef struct {
+    char *name;
+    char *path;      /* its top folder: "" or "mount://..." */
+    int is_default;  /* the server's default mount (path is "") */
+    int is_start;    /* open this one first: the one set for this user, else
+                        the default one, else the first */
+} p2f_mount;
+
+/*
+ * The mounts that this token can reach; there can be none. A server from
+ * before mounts gives P2F_ERR_HTTP (404). Free with p2f_mounts_free.
+ */
+int p2f_mounts(p2f_client *c, p2f_mount **mounts, size_t *count);
+void p2f_mounts_free(p2f_mount *mounts, size_t count);
+
+/* The length of the mount part of a remote path ("mount://Movies" of
+ * "mount://Movies/2024"); 0 for a plain path. */
+size_t p2f_mount_len(const char *remote);
+
 /* ---- Listing ---------------------------------------------------------- */
 
 typedef struct {
@@ -179,7 +208,7 @@ typedef struct {
     int64_t size;  /* -1 for a folder */
 } p2f_entry;
 
-/* List a remote folder. "" is the shared root. Free with p2f_entries_free. */
+/* List a remote folder. "" is the top folder of the default mount. Free with p2f_entries_free. */
 int p2f_list(p2f_client *c, const char *path,
              p2f_entry **entries, size_t *count);
 void p2f_entries_free(p2f_entry *entries, size_t count);
