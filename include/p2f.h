@@ -141,7 +141,8 @@ typedef struct p2f_addr {
  *            (error or timeout).
  *   close    close the handle.
  *
- * The hooks can be called from any thread that uses the client. Set it
+ * The hooks can be called from any thread that uses the client, and from
+ * the threads of a download over several connections. Set it
  * before the first request; NULL goes back to the system sockets. The
  * library keeps the pointer, so `net` must outlive the client.
  */
@@ -161,7 +162,9 @@ void p2f_client_set_net(p2f_client *c, const p2f_net *net);
 /*
  * A log of this client's requests, one line for each: what was asked, the
  * answer, and the address and server that gave it. Never the token. It is
- * called on the thread that makes the request. NULL turns it off.
+ * called on the thread that makes the request: a download over several
+ * connections makes them from its own threads, also at the same time. NULL
+ * turns it off.
  */
 typedef void (*p2f_log_fn)(void *user, const char *line);
 void p2f_client_set_log(p2f_client *c, p2f_log_fn log, void *user);
@@ -242,6 +245,9 @@ enum {
     P2F_REPAIR_FETCHING = 2    /* fetching the damaged pieces again */
 };
 
+#define P2F_DEFAULT_CONNECTIONS 4
+#define P2F_MAX_CONNECTIONS 16
+
 /* Return non-zero to stop. The bytes on disk are kept for a resume. */
 typedef int (*p2f_progress_fn)(const p2f_progress *p, void *user);
 
@@ -260,6 +266,12 @@ typedef struct {
      * P2F_ERR_CHECKSUM returned (the next call downloads it again). 0 (the
      * default) fetches only its missing or damaged pieces again. */
     int no_repair;
+    /* How many connections to the server fetch one file at the same time, 1
+     * to P2F_MAX_CONNECTIONS; 0 means P2F_DEFAULT_CONNECTIONS. More
+     * than one helps on a long or lossy path, where a single one does not
+     * fill the line. Small files use one. Each needs 8 MiB of
+     * memory and a thread. on_progress still comes on the calling thread. */
+    int connections;
 } p2f_download_opts;
 
 /*

@@ -145,6 +145,31 @@ bad:
     return P2F_ERR_ARG;
 }
 
+p2f_client *p2f_client_clone(const p2f_client *c)
+{
+    p2f_client *n = calloc(1, sizeof(*n));
+    if (!n)
+        return NULL;
+    p2f_tls_init(n);
+    strcpy(n->host, c->host);
+    strcpy(n->tls_name, c->tls_name);
+    strcpy(n->authority, c->authority);
+    strcpy(n->base_path, c->base_path);
+    n->port = c->port;
+    n->tls = c->tls;
+    n->timeout_ms = c->timeout_ms;
+    n->net = c->net;
+    n->log = c->log;
+    n->log_user = c->log_user;
+    n->token = strdup(c->token);
+    n->ca_file = c->ca_file ? strdup(c->ca_file) : NULL;
+    if (!n->token || (c->ca_file && !n->ca_file)) {
+        p2f_client_free(n);
+        return NULL;
+    }
+    return n;
+}
+
 void p2f_client_free(p2f_client *c)
 {
     if (!c)

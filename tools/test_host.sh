@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 CLI=build/host/p2f-cli
 T=$(mktemp -d)
 TOKEN=p2f_testtoken
-PORT=18765
+PORT=${PORT:-18765}
 URL=http://127.0.0.1:$PORT
 PASS=0; FAIL=0
 ok()   { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -111,7 +111,7 @@ start_server RANGE_LOG="$LOG"
 # R1. A corrupt partial: the finished download fails the checksum and is
 #     healed (pieces 0-15 fetched again), not removed.
 : > "$LOG"; mkdir -p "$T/r1"; head -c 4000000 /dev/urandom > "$T/r1/ep02.mkv"
-out=$($CLI $URL $TOKEN "$F2" "$T/r1" 2>/dev/null)
+out=$($CLI $URL $TOKEN "$F2" "$T/r1" --connections 1 2>/dev/null)
 cmp "$SRC2" "$T/r1/ep02.mkv" && echo "$out" | grep -q "repaired 16 pieces" && [ "$(bounded)" = 16 ] \
   && ok "corrupt partial healed: 16 pieces fetched again" || bad "corrupt partial heal ($out, $(bounded) ranges)"
 
