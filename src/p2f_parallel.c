@@ -188,7 +188,7 @@ static void *work(void *arg)
 {
     worker *w = arg;
     parallel *p = w->p;
-    int fails = 0, leave = 0, rc = P2F_OK;
+    int fails = 0, leave = 0, moved, rc = P2F_OK;
     p2f_http *h = malloc(sizeof(*h));
     chunk *k;
 
@@ -208,8 +208,9 @@ static void *work(void *arg)
         }
 
         pthread_mutex_lock(&p->lock);
-        if (k->got > had)
-            fails = 0;  /* it did get somewhere */
+        moved = k->got > had;
+        if (moved)
+            fails = 0;
         k->owner = NULL;
         pthread_cond_broadcast(&p->work);
         if (p2f_flag_get(&w->stop)) {
@@ -219,7 +220,8 @@ static void *work(void *arg)
         } else if (rc != P2F_ERR_NET || ++fails >= LEAVE_AFTER) {
             leave = 1;
         } else {
-            uint64_t until = p2f_platform_now_ms() + (uint64_t)(500 << fails), now;
+            /* Reconnect soon if it did get somewhere. */
+            uint64_t until = p2f_platform_now_ms() + (moved ? 100u : 500u << fails), now;
             while (!p->quit && (now = p2f_platform_now_ms()) < until)
                 wait_ms(&p->work, &p->lock, (int)(until - now));
         }
