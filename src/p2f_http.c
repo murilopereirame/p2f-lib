@@ -1,10 +1,12 @@
 /*
  * A small HTTP/1.1 GET client over BSD sockets. One request per
- * connection ("Connection: close"). Supports Content-Length, chunked
- * transfer encoding and read-until-close bodies.
+ * connection ("Connection: close"), or several in a row (p2f_http_next).
+ * Supports Content-Length, chunked transfer encoding and read-until-close
+ * bodies.
  */
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +19,7 @@
 #include "mbedtls/net_sockets.h"  /* only for the MBEDTLS_ERR_NET_* codes */
 
 #define USER_AGENT "p2f-c/0.2"
+#define STOP_CHECK_MS 200
 
 int p2f_fail(p2f_client *c, int code, const char *fmt, ...)
 {
@@ -76,9 +79,34 @@ static ssize_t raw_send(p2f_http *h, const void *buf, size_t len)
     return n;
 }
 
+/* Wait for data in short steps, to see *h->stop. Return 0 to go on and read
+ * (also when poll fails: the socket has its own timeout). */
+static int wait_readable(p2f_http *h)
+{
+    uint64_t start = p2f_platform_now_ms();
+    for (;;) {
+        struct pollfd p = { h->fd, POLLIN, 0 };
+        int n = poll(&p, 1, STOP_CHECK_MS);
+        if (p2f_flag_get(h->stop)) {
+            errno = EINTR;
+            return -1;
+        }
+        if (n != 0 && !(n < 0 && errno == EINTR))
+            return 0;
+        if (h->timeout_ms > 0 && p2f_platform_now_ms() - start >= (uint64_t)h->timeout_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
+}
+
 static ssize_t raw_recv(p2f_http *h, void *buf, size_t len)
 {
     ssize_t n;
+    if (h->stop && p2f_flag_get(h->stop)) {
+        errno = EINTR;
+        return -1;
+    }
     if (h->net) {
         n = (ssize_t)h->net->recv(h->net->ctx, h->nh, buf, len);
         if (n < 0) {
@@ -87,6 +115,8 @@ static ssize_t raw_recv(p2f_http *h, void *buf, size_t len)
         }
         return n;
     }
+    if (h->stop && wait_readable(h) != 0)
+        return -1;
     do {
         n = recv(h->fd, buf, len, 0);
     } while (n < 0 && errno == EINTR);
@@ -305,28 +335,30 @@ static int open_connection(p2f_client *c, int timeout_ms, p2f_http *h)
     return P2F_OK;
 }
 
-static int request(p2f_client *c, const char *path_query,
-                   int64_t range_start, int64_t range_end,
-                   int timeout_ms, p2f_http *h)
+static int connect_server(p2f_client *c, int timeout_ms, p2f_http *h)
+{
+    int rc = open_connection(c, timeout_ms, h);
+    if (rc == P2F_OK && c->tls) {
+        rc = tls_connect(c, h);
+        if (rc != P2F_OK)
+            p2f_http_close(h);
+    }
+    return rc;
+}
+
+/* Send the request on the open connection h and read the answer's headers.
+ * On an error h is closed. */
+static int exchange(p2f_client *c, const char *path_query,
+                    int64_t range_start, int64_t range_end, p2f_http *h)
 {
     char req[4096], line[2048];
-    int n;
+    int n, minor = 0;
 
-    memset(h, 0, sizeof(*h));
-    h->fd = -1;
-    h->nh = -1;
+    h->status = 0;
     h->content_length = -1;
-
-    n = open_connection(c, timeout_ms, h);
-    if (n != P2F_OK)
-        return n;
-    if (c->tls) {
-        int rc = tls_connect(c, h);
-        if (rc != P2F_OK) {
-            p2f_http_close(h);
-            return rc;
-        }
-    }
+    h->retry_after_ms = 0;
+    h->chunked = 0;
+    h->eof = 0;
 
     n = snprintf(req, sizeof(req),
                  "GET %s%s HTTP/1.1\r\n"
@@ -334,8 +366,9 @@ static int request(p2f_client *c, const char *path_query,
                  "Authorization: Bearer %s\r\n"
                  "User-Agent: " USER_AGENT "\r\n"
                  "Accept-Encoding: identity\r\n"
-                 "Connection: close\r\n",
-                 c->base_path, path_query, c->authority, c->port, c->token);
+                 "Connection: %s\r\n",
+                 c->base_path, path_query, c->authority, c->port, c->token,
+                 h->keep ? "keep-alive" : "close");
     if (n > 0 && range_end >= range_start && range_start >= 0 &&
         (size_t)n < sizeof(req))
         n += snprintf(req + n, sizeof(req) - (size_t)n,
@@ -357,10 +390,13 @@ static int request(p2f_client *c, const char *path_query,
 
     /* Status line. */
     if (read_line(h, line, sizeof(line)) != 0 ||
-        sscanf(line, "HTTP/%*d.%*d %d", &h->status) != 1) {
+        sscanf(line, "HTTP/%*d.%d %d", &minor, &h->status) != 2) {
         p2f_http_close(h);
         return p2f_fail(c, P2F_ERR_NET, "no valid HTTP response");
     }
+
+    if (minor == 0)
+        h->keep = 0;  /* HTTP/1.0 */
 
     /* Headers. */
     for (;;) {
@@ -383,6 +419,8 @@ static int request(p2f_client *c, const char *path_query,
         else if (strcasecmp(line, "Transfer-Encoding") == 0 &&
                  strstr(val, "chunked"))
             h->chunked = 1;
+        else if (strcasecmp(line, "Connection") == 0 && strcasecmp(val, "close") == 0)
+            h->keep = 0;
         else if (strcasecmp(line, "Server") == 0) {
             size_t i;
             for (i = 0; val[i] && i + 1 < sizeof(c->server); i++)
@@ -407,16 +445,46 @@ static int request(p2f_client *c, const char *path_query,
     return P2F_OK;
 }
 
-int p2f_http_get_range(p2f_client *c, const char *path_query,
-                       int64_t range_start, int64_t range_end,
-                       int timeout_ms, p2f_http *h)
+static void start_http(p2f_http *h, int timeout_ms, int keep, const p2f_flag *stop)
+{
+    memset(h, 0, sizeof(*h));
+    h->fd = -1;
+    h->nh = -1;
+    h->timeout_ms = timeout_ms;
+    h->keep = keep;
+    h->stop = stop;
+}
+
+/* One request on h, which may still have an open connection. */
+static int request(p2f_client *c, const char *path_query, int64_t range_start,
+                   int64_t range_end, p2f_http *h)
+{
+    int rc;
+
+    if (p2f_http_is_open(h)) {
+        /* Only a connection whose last answer was read to its end. */
+        if (h->keep && h->eof && h->pos == h->len &&
+            exchange(c, path_query, range_start, range_end, h) == P2F_OK)
+            return P2F_OK;
+        /* The server closes a connection that was quiet for a while: that is
+         * no failure, so ask again on a new one. */
+        p2f_http_close(h);
+        if (h->stop && p2f_flag_get(h->stop))
+            return p2f_fail(c, P2F_ERR_NET, "stopped");
+        start_http(h, h->timeout_ms, 1, h->stop);
+    }
+    c->peer[0] = c->server[0] = '\0';
+    rc = connect_server(c, h->timeout_ms, h);
+    return rc == P2F_OK ? exchange(c, path_query, range_start, range_end, h) : rc;
+}
+
+static int logged_request(p2f_client *c, const char *path_query,
+                          int64_t range_start, int64_t range_end, p2f_http *h)
 {
     uint64_t began = p2f_platform_now_ms();
     char range[64] = "", line[1024];
-    int rc;
+    int rc = request(c, path_query, range_start, range_end, h);
 
-    c->peer[0] = c->server[0] = '\0';
-    rc = request(c, path_query, range_start, range_end, timeout_ms, h);
     if (!c->log)
         return rc;
     if (range_start >= 0 && range_end >= range_start)
@@ -433,6 +501,31 @@ int p2f_http_get_range(p2f_client *c, const char *path_query,
                  c->peer[0] ? c->peer : "nobody", (unsigned)(p2f_platform_now_ms() - began));
     c->log(c->log_user, line);
     return rc;
+}
+
+int p2f_http_get_range(p2f_client *c, const char *path_query,
+                       int64_t range_start, int64_t range_end,
+                       int timeout_ms, p2f_http *h)
+{
+    start_http(h, timeout_ms, 0, NULL);
+    return logged_request(c, path_query, range_start, range_end, h);
+}
+
+void p2f_http_init(p2f_http *h, int timeout_ms, const p2f_flag *stop)
+{
+    start_http(h, timeout_ms, 1, stop);
+}
+
+int p2f_http_next(p2f_client *c, const char *path_query, int64_t range_start,
+                  int64_t range_end, p2f_http *h)
+{
+    h->keep = 1;
+    return logged_request(c, path_query, range_start, range_end, h);
+}
+
+int p2f_http_is_open(const p2f_http *h)
+{
+    return h->fd >= 0 || h->nh >= 0;
 }
 
 ssize_t p2f_http_read(p2f_http *h, void *out, size_t n)

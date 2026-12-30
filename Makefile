@@ -2,7 +2,9 @@
 #
 #   make              desktop library + p2f-cli     -> build/host/
 #   make test         desktop build + end-to-end tests (needs Node 20+):
-#                     test-host (transfers, HTTPS), test-net (names, DNS, IPv6)
+#                     test-host (transfers, HTTPS), test-net (names, DNS,
+#                     IPv6), test-parallel (several connections). They can
+#                     run at the same time: make -j3 test
 #   make ps4          PS4 library (OpenOrbis)        -> build/ps4/libp2f.a
 #                     needs OO_PS4_TOOLCHAIN=/path/to/PS4Toolchain. It has no
 #                     platform layer: the app defines the hooks in
@@ -25,7 +27,7 @@ CJSON    := third_party/cJSON
 
 CORE_SRC := src/p2f_client.c src/p2f_http.c src/p2f_crypto.c src/p2f_policy.c \
             src/p2f_download.c src/p2f_repair.c src/p2f_tls.c src/p2f_dns.c \
-            src/p2f_socket.c src/ca_bundle.c \
+            src/p2f_socket.c src/p2f_parallel.c src/ca_bundle.c \
             $(CJSON)/cJSON.c
 MBED_SRC := $(wildcard $(MBEDTLS)/library/*.c)
 DEFS     := -DMBEDTLS_CONFIG_FILE='"p2f_mbedtls_config.h"' -DP2F_VERSION='"$(VERSION)"'
@@ -49,7 +51,7 @@ $(HOST)/libp2f.a: $(HOST_OBJ)
 	$(AR) rcs $@ $^
 
 $(HOST)/p2f-cli: $(HOST)/tools/p2f_cli.o $(HOST)/libp2f.a
-	$(CC) -o $@ $^
+	$(CC) -o $@ $^ -lpthread
 
 $(HOST)/$(MBEDTLS)/%.o: $(MBEDTLS)/%.c src/p2f_mbedtls_config.h
 	@mkdir -p $(dir $@)
@@ -59,13 +61,16 @@ $(HOST)/%.o: %.c $(HEADERS) VERSION
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c -o $@ $<
 
-test: test-host test-net
+test: test-host test-net test-parallel
 
 test-host: host
 	tools/test_host.sh
 
 test-net: host
 	tools/test_net.sh
+
+test-parallel: host
+	tools/test_parallel.sh
 
 # ---- PS4 (OpenOrbis) -----------------------------------------------------
 

@@ -21,6 +21,12 @@ What the library does:
   cookie session in a browser.
 - **Resumable.** A stopped file keeps its bytes. The next try continues from
   that byte with an HTTP `Range` request on the `/api/raw` webseed.
+- **Several connections for one file** (C client; 4 by default). On a long or
+  lossy path a single connection does not fill the line. The chunks are put
+  in order in memory, so the file on disk still only grows at its end and a
+  resume works as before, also between versions. A dropped or stuck
+  connection is replaced without ending the download, and a server that
+  allows fewer connections gets fewer.
 - **Decrypted end to end.** Files are AES-256-CTR ciphertext on the wire. The
   key is ECDH-wrapped per transfer (P-256 / HKDF-SHA256 / AES-256-GCM).
 - **Verified.** A finished file is checked against the server's plaintext SHA-256.
@@ -66,7 +72,7 @@ What the library does:
 ```sh
 scripts/fetch_deps.sh                 # mbedTLS 3.6.2, cJSON 1.7.19 -> third_party/
 make                                  # desktop: build/host/libp2f.a + p2f-cli
-make test                             # desktop build + 65 end-to-end tests (Node 20+, python3-cryptography)
+make test                             # desktop build + end-to-end tests (Node 20+, python3-cryptography)
 
 scripts/install_toolchains.sh ps4 wasm android   # OpenOrbis v0.5.2, wasi-sdk 25, NDK r27c -> toolchains/
 export OO_PS4_TOOLCHAIN=$PWD/toolchains/PS4Toolchain WASI_SDK_PATH=$PWD/toolchains/wasi-sdk
@@ -112,11 +118,16 @@ p2f_client_new(&c, "https://files.example.com", "p2f_...", 0);
 p2f_client_set_ca_file(c, "/data/p2f/ca.pem");   /* optional */
 p2f_download_opts o = { on_progress, user, 1 /* verify */, 60000 /* idle ms */,
                         0 /* prepare timeout: wait until stopped */,
-                        0 /* no_repair: 0 = repair damaged files */ };
+                        0 /* no_repair: 0 = repair damaged files */,
+                        0 /* connections for one file: 0 = the default, 4 */ };
 int rc = p2f_download_path(c, "movies/Film.2024", "/data/p2f/downloads", &o, NULL, 0);
 if (p2f_is_retryable(rc)) { /* call again: it resumes */ }
 p2f_client_free(c);
 ```
+
+With `connections` over 1, each takes a thread and 8 MiB of memory while a
+file downloads, and the hooks in `p2f_net` and the log function are called
+from those threads. The progress callback stays on the calling thread.
 
 While the server prepares a file, the progress callback gets
 `p->preparing == 1` with `prepare_done` / `prepare_total`. During a repair

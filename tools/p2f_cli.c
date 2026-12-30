@@ -3,6 +3,7 @@
  *   p2f-cli <base_url> <token> <remote_path> <local_dir> [--abort-at N]
  *           [--abort-preparing] [--prepare-timeout ms] [--ls] [--ca file.pem]
  *           [--dns ip[:port]] [--no-repair]   (IPv6: [::1]:53)
+ *           [--connections N] [--idle ms]
  *           [--mounts]     list the mounts; the remote path of a file in one
  *                          is mount://<name>/<path>
  *           [--pieces N]   read the file with p2f_file_fetch, N pieces per
@@ -52,7 +53,7 @@ static int on_progress(const p2f_progress *p, void *user)
 /* Every piece, in groups of n from the end to the start, with retries. */
 static int read_pieces(p2f_client *c, const char *remote, const char *dir, size_t n)
 {
-    p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0 };
+    p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0, 0 };
     p2f_file *f = NULL;
     uint8_t **bufs = calloc(n, sizeof(*bufs));
     char path[1100];
@@ -98,7 +99,7 @@ static void print_log(void *user, const char *line)
 int main(int argc, char **argv)
 {
     p2f_client *c;
-    p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0 };
+    p2f_download_opts o = { on_progress, NULL, 1, 5000, 0, 0, 0 };
     char local[1024];
     const char *ca = NULL;
     int rc, i, ls = 0, mounts = 0, pieces = 0, log = 0;
@@ -107,7 +108,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s <base_url> <token> <remote> <local_dir>"
                         " [--abort-at N] [--abort-preparing] [--prepare-timeout ms]"
                         " [--ls] [--ca file.pem] [--dns ip[:port]]"
-                        " [--no-repair] [--mounts] [--pieces N] [--log]\n", argv[0]);
+                        " [--no-repair] [--connections N] [--mounts] [--pieces N] [--log]\n", argv[0]);
         return 2;
     }
     for (i = 5; i < argc; i++) {
@@ -127,6 +128,10 @@ int main(int argc, char **argv)
             p2f_set_dns_server(argv[++i]);
         else if (strcmp(argv[i], "--no-repair") == 0)
             o.no_repair = 1;
+        else if (strcmp(argv[i], "--connections") == 0 && i + 1 < argc)
+            o.connections = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--idle") == 0 && i + 1 < argc)
+            o.idle_timeout_ms = atoi(argv[++i]);
         else if (strcmp(argv[i], "--pieces") == 0 && i + 1 < argc)
             pieces = atoi(argv[++i]);
         else if (strcmp(argv[i], "--log") == 0)

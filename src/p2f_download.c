@@ -30,6 +30,7 @@
 
 #define BLOCK_LEN 16
 #define IO_BUF (256 * 1024)
+#define PARALLEL_MIN (4 * 1024 * 1024)  /* a smaller rest uses one connection */
 #define MAX_PIECE (64 * 1024 * 1024)  /* the server uses up to 8 MiB */
 
 typedef struct {
@@ -456,7 +457,7 @@ static int load_layout(p2f_client *c, const file_meta *m, const char *remote,
  * close h, and return P2F_ERR_NET if asking again can help (the policy is
  * p2f_retry_delay_ms), else P2F_ERR_HTTP.
  */
-static int raw_refused(p2f_client *c, p2f_http *h, const char *what)
+int p2f_raw_refused(p2f_client *c, p2f_http *h, const char *what)
 {
     char body[2048];
     size_t used = 0;
@@ -495,11 +496,12 @@ static void set_repair(run_state *s, int phase, uint32_t done, uint32_t total)
 }
 
 /*
- * Fetch the ciphertext of one piece into buf with a range request, and
+ * Fetch the ciphertext of one piece into buf with a range request on h, and
  * check it against its hash. Network errors and bad data are tried again.
  */
-static int fetch_piece(p2f_client *c, const char *pq, const p2f_torrent_layout *t,
-                       size_t index, uint8_t *buf, int idle, run_state *s)
+static int fetch_piece(p2f_client *c, p2f_http *h, const char *pq,
+                       const p2f_torrent_layout *t, size_t index, uint8_t *buf,
+                       run_state *s)
 {
     int64_t start;
     size_t size;
@@ -507,37 +509,37 @@ static int fetch_piece(p2f_client *c, const char *pq, const p2f_torrent_layout *
 
     p2f_torrent_piece(t, index, &start, &size);
     for (attempt = 0; attempt < REPAIR_TRIES; attempt++) {
-        p2f_http h;
         size_t got = 0;
         int status;
 
         if (attempt > 0 && wait_or_stop(s, 1000 << (attempt - 1)))
             return P2F_ERR_ABORT;
         c->last_status = 0;
-        rc = p2f_http_get_range(c, pq, start, start + (int64_t)size - 1, idle, &h);
+        rc = p2f_http_next(c, pq, start, start + (int64_t)size - 1, h);
         if (rc == P2F_ERR_NET)
             continue;
         if (rc != P2F_OK)
             return rc;
-        status = h.status;
+        status = h->status;
         /* 206, or a 200 with the whole file when the piece starts at 0. */
         if (status != 206 && !(status == 200 && start == 0)) {
-            rc = raw_refused(c, &h, "a range request got");
+            rc = p2f_raw_refused(c, h, "a range request got");
             if (rc == P2F_ERR_NET)
                 continue;
             return rc;
         }
         while (got < size) {
-            ssize_t n = p2f_http_read(&h, buf + got, size - got);
+            ssize_t n = p2f_http_read(h, buf + got, size - got);
             if (n <= 0)
                 break;
             got += (size_t)n;
             if (report(s)) {
-                p2f_http_close(&h);
+                p2f_http_close(h);
                 return P2F_ERR_ABORT;
             }
         }
-        p2f_http_close(&h);
+        if (got < size || status != 206)
+            p2f_http_close(h);
         if (got == size && p2f_piece_matches(t, index, buf, size))
             return P2F_OK;
         rc = got == size
@@ -564,10 +566,12 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
     p2f_torrent_layout t;
     FILE *f = NULL;
     char *pq = NULL;
+    p2f_http h;
     int64_t have;
-    int rc, idle;
+    int rc;
 
     *fixed = 0;
+    p2f_http_init(&h, s->opts->idle_timeout_ms > 0 ? s->opts->idle_timeout_ms : 60000, NULL);
     rc = load_layout(c, m, file->remote, &torrent, &t);
     if (rc != P2F_OK)
         return rc;
@@ -620,7 +624,6 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
             rc = P2F_ERR_NOMEM;
             goto out;
         }
-        idle = s->opts->idle_timeout_ms > 0 ? s->opts->idle_timeout_ms : 60000;
         set_repair(s, P2F_REPAIR_FETCHING, 0, (uint32_t)nbad);
         if (report(s)) {
             rc = P2F_ERR_ABORT;
@@ -630,7 +633,7 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
             int64_t start;
             size_t size;
             p2f_torrent_piece(&t, bad[i], &start, &size);
-            rc = fetch_piece(c, pq, &t, bad[i], buf, idle, s);
+            rc = fetch_piece(c, &h, pq, &t, bad[i], buf, s);
             if (rc != P2F_OK)
                 goto out;
             p2f_ctr_xor_at(key, iv, (uint64_t)start, buf, size);
@@ -656,6 +659,7 @@ static int heal_file(p2f_client *c, const remote_file *file, const char *local,
     rc = P2F_OK;
 
 out:
+    p2f_http_close(&h);
     if (f && fclose(f) != 0 && rc == P2F_OK)
         rc = p2f_fail(c, P2F_ERR_IO, "close failed for %s", local);
     set_repair(s, P2F_REPAIR_NONE, 0, 0);
@@ -713,6 +717,157 @@ static int check_and_heal(p2f_client *c, const remote_file *file,
 
 /* ---- One file --------------------------------------------------------- */
 
+/* The local file while its bytes arrive. */
+typedef struct {
+    p2f_client *c;
+    run_state *s;
+    const char *path;
+    uint64_t base;    /* bytes of the files before this one */
+    int64_t at;       /* the size of the file now */
+    FILE *f;          /* opened by the first write */
+    int append;
+    int hashing;      /* sha has every byte up to `at` */
+    mbedtls_sha256_context sha;
+} local_file;
+
+/* The next bytes go at start: the end of the file, or 0 for a new file. */
+static void local_start(local_file *l, int64_t start, int append)
+{
+    l->at = start;
+    l->append = append;
+    /* Hash as it streams when the copy starts at zero; else re-read later. */
+    l->hashing = start == 0;
+    if (l->hashing) {
+        mbedtls_sha256_init(&l->sha);
+        mbedtls_sha256_starts(&l->sha, 0);
+    }
+}
+
+static int local_write(void *user, const uint8_t *buf, size_t n)
+{
+    local_file *l = user;
+    if (!l->f && !(l->f = fopen(l->path, l->append ? "ab" : "wb")))
+        return p2f_fail(l->c, P2F_ERR_IO, "cannot open %s (errno %d)", l->path, errno);
+    if (fwrite(buf, 1, n, l->f) != n)
+        return p2f_fail(l->c, P2F_ERR_IO, "write failed (disk full?)");
+    if (l->hashing)
+        mbedtls_sha256_update(&l->sha, buf, n);
+    l->at += (int64_t)n;
+    return P2F_OK;
+}
+
+/* Close it. Return rc, or why closing failed if rc is P2F_OK. */
+static int local_close(local_file *l, int rc)
+{
+    if (l->f && fclose(l->f) != 0 && rc == P2F_OK)
+        rc = p2f_fail(l->c, P2F_ERR_IO, "close failed for %s", l->path);
+    l->f = NULL;
+    return rc;
+}
+
+static void local_drop_hash(local_file *l)
+{
+    if (l->hashing)
+        mbedtls_sha256_free(&l->sha);
+    l->hashing = 0;
+}
+
+typedef struct {
+    local_file *file;
+    uint64_t from;    /* bytes_done when it began */
+} parallel_user;
+
+static int parallel_write(void *user, const uint8_t *buf, size_t n)
+{
+    return local_write(((parallel_user *)user)->file, buf, n);
+}
+
+static int parallel_report(void *user, int64_t received)
+{
+    parallel_user *u = user;
+    u->file->s->prog.bytes_done = u->from + (uint64_t)received;
+    return report(u->file->s) ? P2F_ERR_ABORT : P2F_OK;
+}
+
+/* Fetch the rest of the file over several connections. P2F_PARALLEL_NO: go
+ * on from l->at with one. */
+static int fetch_parallel(local_file *l, const char *pq, int64_t length,
+                          const uint8_t key[32], const uint8_t iv[16],
+                          int connections, int idle)
+{
+    parallel_user u = { l, l->base + (uint64_t)l->at };
+    p2f_parallel_job job = { pq, key, iv, l->at, length, connections, idle,
+                             parallel_write, parallel_report, &u };
+    return p2f_parallel_fetch(l->c, &job);
+}
+
+/* The same with one request. */
+static int fetch_single(local_file *l, const char *pq, const uint8_t key[32],
+                        const uint8_t iv[16], int idle)
+{
+    int64_t block_start = l->at - (l->at % BLOCK_LEN), drop = l->at - block_start;
+    p2f_client *c = l->c;
+    unsigned char *buf;
+    p2f_http h;
+    p2f_ctr ctr;
+    int rc;
+
+    c->last_status = 0;
+    rc = p2f_http_get(c, pq, block_start, idle, &h);
+    if (rc != P2F_OK)
+        return rc;
+    if (h.status < 200 || h.status > 299)
+        return p2f_raw_refused(c, &h, "the download got");
+    /* A range was asked for but the whole file came: start from zero. */
+    if (block_start > 0 && h.status != 206) {
+        block_start = drop = 0;
+        local_drop_hash(l);
+        rc = local_close(l, P2F_OK);
+        if (rc != P2F_OK) {
+            p2f_http_close(&h);
+            return rc;
+        }
+        local_start(l, 0, 0);
+    }
+
+    if (p2f_ctr_init(&ctr, key, iv, (uint64_t)block_start / BLOCK_LEN) != P2F_OK) {
+        p2f_http_close(&h);
+        return p2f_fail(c, P2F_ERR_CRYPTO, "AES init failed");
+    }
+    buf = malloc(IO_BUF);
+    if (!buf)
+        rc = P2F_ERR_NOMEM;
+    while (rc == P2F_OK) {
+        ssize_t n = p2f_http_read(&h, buf, IO_BUF);
+        unsigned char *out = buf;
+        if (n == 0)
+            break;
+        if (n < 0) {
+            rc = p2f_fail(c, P2F_ERR_NET, "connection lost or stalled");
+            break;
+        }
+        p2f_ctr_update(&ctr, buf, (size_t)n);
+        if (drop > 0) {
+            int64_t d = drop < n ? drop : n;
+            out += d;
+            n -= (ssize_t)d;
+            drop -= d;
+        }
+        if (n == 0)
+            continue;
+        rc = local_write(l, out, (size_t)n);
+        if (rc == P2F_OK) {
+            l->s->prog.bytes_done = l->base + (uint64_t)l->at;
+            if (report(l->s))
+                rc = P2F_ERR_ABORT;
+        }
+    }
+    p2f_http_close(&h);
+    p2f_ctr_free(&ctr);
+    free(buf);
+    return rc;
+}
+
 static int download_file_meta(p2f_client *c, const remote_file *file,
                               const char *local, p2f_keypair *kp,
                               const char *server_pub, uint64_t base,
@@ -720,13 +875,10 @@ static int download_file_meta(p2f_client *c, const remote_file *file,
                               uint8_t iv[16])
 {
     p2f_resume_plan plan;
-    int64_t existing, start, block_start, drop, written = 0;
-    int append, hashing = 0, rc, idle;
-    p2f_http h;
-    p2f_ctr ctr;
-    mbedtls_sha256_context sha;
-    unsigned char *buf = NULL;
-    FILE *f = NULL;
+    local_file l;
+    int64_t existing;
+    int rc, idle, connections;
+    char *pq;
 
     s->prog.current = file->remote;
     existing = local_size(local);
@@ -766,107 +918,39 @@ static int download_file_meta(p2f_client *c, const remote_file *file,
     }
     if (!plan.append && existing > 0)
         remove(local);  /* the local file is bad; start again */
-    start = plan.start;
-    append = plan.append;
-    block_start = start - (start % BLOCK_LEN);
-    drop = start - block_start;
 
-    s->prog.bytes_done = base + (uint64_t)start;
+    s->prog.bytes_done = base + (uint64_t)plan.start;
     if (report(s))
         return P2F_ERR_ABORT;
 
+    pq = p2f_remote_query("/api/raw", file->remote);
+    if (!pq)
+        return P2F_ERR_NOMEM;
     idle = s->opts->idle_timeout_ms > 0 ? s->opts->idle_timeout_ms : 60000;
-    {
-        char *pq = p2f_remote_query("/api/raw", file->remote);
-        if (!pq)
-            return P2F_ERR_NOMEM;
-        c->last_status = 0;
-        rc = p2f_http_get(c, pq, block_start, idle, &h);
-        free(pq);
-        if (rc != P2F_OK)
-            return rc;
-    }
-    if (h.status < 200 || h.status > 299)
-        return raw_refused(c, &h, "the download got");
-    /* A range was asked for but the whole file came: start from zero. */
-    if (block_start > 0 && h.status != 206) {
-        block_start = 0;
-        drop = 0;
-        start = 0;
-        append = 0;
-    }
-
-    if (p2f_ctr_init(&ctr, key, iv, (uint64_t)block_start / BLOCK_LEN) != P2F_OK) {
-        p2f_http_close(&h);
-        return p2f_fail(c, P2F_ERR_CRYPTO, "AES init failed");
-    }
-
-    buf = malloc(IO_BUF);
-    f = fopen(local, append ? "ab" : "wb");
-    if (!buf || !f) {
-        rc = buf ? p2f_fail(c, P2F_ERR_IO, "cannot open %s (errno %d)", local, errno)
-                 : P2F_ERR_NOMEM;
-        goto done;
-    }
-
-    /* Hash as it streams when the copy starts at zero; else re-read later. */
-    hashing = (start == 0);
-    if (hashing) {
-        mbedtls_sha256_init(&sha);
-        mbedtls_sha256_starts(&sha, 0);
-    }
-
-    rc = P2F_OK;
-    for (;;) {
-        ssize_t n = p2f_http_read(&h, buf, IO_BUF);
-        unsigned char *out = buf;
-        if (n == 0)
-            break;
-        if (n < 0) {
-            rc = p2f_fail(c, P2F_ERR_NET, "connection lost or stalled");
-            break;
-        }
-        p2f_ctr_update(&ctr, buf, (size_t)n);
-        if (drop > 0) {
-            int64_t d = drop < n ? drop : n;
-            out += d;
-            n -= (ssize_t)d;
-            drop -= d;
-        }
-        if (n == 0)
-            continue;
-        if (fwrite(out, 1, (size_t)n, f) != (size_t)n) {
-            rc = p2f_fail(c, P2F_ERR_IO, "write failed (disk full?)");
-            break;
-        }
-        if (hashing)
-            mbedtls_sha256_update(&sha, out, (size_t)n);
-        written += n;
-        s->prog.bytes_done = base + (uint64_t)(start + written);
-        if (report(s)) {
-            rc = P2F_ERR_ABORT;
-            break;
-        }
-    }
-
-done:
-    p2f_http_close(&h);
-    p2f_ctr_free(&ctr);
-    free(buf);
-    if (f && fclose(f) != 0 && rc == P2F_OK)
-        rc = p2f_fail(c, P2F_ERR_IO, "close failed for %s", local);
+    connections = s->opts->connections > 0 ? s->opts->connections : P2F_DEFAULT_CONNECTIONS;
+    memset(&l, 0, sizeof(l));
+    l.c = c;
+    l.s = s;
+    l.path = local;
+    l.base = base;
+    local_start(&l, plan.start, plan.append);
+    rc = P2F_PARALLEL_NO;
+    if (connections > 1 && mp->length - plan.start >= PARALLEL_MIN)
+        rc = fetch_parallel(&l, pq, mp->length, key, iv, connections, idle);
+    if (rc == P2F_PARALLEL_NO)
+        rc = fetch_single(&l, pq, key, iv, idle);
+    free(pq);
+    rc = local_close(&l, rc);
     if (rc != P2F_OK) {
-        if (hashing)
-            mbedtls_sha256_free(&sha);
-        if (rc == P2F_ERR_NET)
+        local_drop_hash(&l);
+        if (rc == P2F_ERR_NET && l.at > plan.start)
             rc = P2F_ERR_SHORT;  /* the bytes so far are kept for a resume */
         return rc;
     }
 
     /* A short read means the link dropped. The next try resumes. */
     if (local_size(local) != mp->length) {
-        if (hashing)
-            mbedtls_sha256_free(&sha);
+        local_drop_hash(&l);
         return p2f_fail(c, P2F_ERR_SHORT, "'%s' is short: %lld of %lld bytes",
                         file->remote, (long long)local_size(local),
                         (long long)mp->length);
@@ -874,10 +958,10 @@ done:
 
     if (s->opts->verify && mp->sha256[0]) {
         char got[65];
-        if (hashing) {
+        if (l.hashing) {
             unsigned char digest[32];
-            mbedtls_sha256_finish(&sha, digest);
-            mbedtls_sha256_free(&sha);
+            mbedtls_sha256_finish(&l.sha, digest);
+            local_drop_hash(&l);
             to_hex(digest, 32, got);
         } else {
             rc = file_sha256(local, got);
@@ -890,9 +974,8 @@ done:
             if (rc != P2F_OK)
                 return rc;
         }
-    } else if (hashing) {
-        mbedtls_sha256_free(&sha);
     }
+    local_drop_hash(&l);
 
     s->prog.bytes_done = base + (uint64_t)mp->length;
     s->prog.files_done++;
@@ -941,7 +1024,7 @@ int p2f_download_path(p2f_client *c, const char *remote, const char *local_dir,
                       const p2f_download_opts *opts, char *out_local,
                       size_t out_local_len)
 {
-    static const p2f_download_opts defaults = { NULL, NULL, 1, 60000, 0, 0 };
+    static const p2f_download_opts defaults = { NULL, NULL, 1, 60000, 0, 0, 0 };
     char server_pub[256];
     char remote_clean[1024];
     file_list files = { 0 };
@@ -1042,7 +1125,7 @@ struct p2f_file {
 int p2f_file_open(p2f_client *c, const char *remote,
                   const p2f_download_opts *opts, p2f_file **out)
 {
-    static const p2f_download_opts defaults = { NULL, NULL, 1, 60000, 0, 0 };
+    static const p2f_download_opts defaults = { NULL, NULL, 1, 60000, 0, 0, 0 };
     char server_pub[256];
     p2f_keypair kp;
     file_meta meta;
@@ -1134,7 +1217,7 @@ int p2f_file_fetch(p2f_client *c, const p2f_file *f, size_t first, size_t count,
         return rc;
     /* 206, or a 200 with the whole file when it starts at 0. */
     if (h.status != 206 && !(h.status == 200 && start == 0)) {
-        rc = raw_refused(c, &h, "a range request got");
+        rc = p2f_raw_refused(c, &h, "a range request got");
         /* The server had the file when it was opened. A 404 now can be a disk
          * or network folder that is away for a moment, so ask again. */
         return c->last_status == 404 ? P2F_ERR_NET : rc;

@@ -81,6 +81,11 @@ int p2f_fail(p2f_client *c, int code, const char *fmt, ...);
 
 /* ---- HTTP (p2f_http.c) ------------------------------------------------ */
 
+/* A flag that one thread sets and others read. */
+typedef struct { int v; } p2f_flag;
+#define p2f_flag_get(f)    __atomic_load_n(&(f)->v, __ATOMIC_ACQUIRE)
+#define p2f_flag_set(f, x) __atomic_store_n(&(f)->v, (x), __ATOMIC_RELEASE)
+
 typedef struct {
     int fd;                    /* system socket, or -1 */
     const p2f_net *net;        /* set when the connection uses c->net */
@@ -92,6 +97,9 @@ typedef struct {
     int chunked;
     int64_t left;            /* bytes left in the body or in this chunk */
     int eof;
+    int timeout_ms;
+    int keep;                /* the connection can take another request */
+    const p2f_flag *stop;    /* may be NULL; see p2f_http_init */
     char buf[16384];
     size_t pos, len;
 } p2f_http;
@@ -108,6 +116,17 @@ int p2f_http_get(p2f_client *c, const char *path_query, int64_t range_start,
 int p2f_http_get_range(p2f_client *c, const char *path_query,
                        int64_t range_start, int64_t range_end,
                        int timeout_ms, p2f_http *h);
+/*
+ * Several requests over one connection. p2f_http_init makes h ready (it does
+ * not connect); then each p2f_http_next asks for one range, on the open
+ * connection if the last body was read to its end, else on a new one. When
+ * *stop (may be NULL) is set, a read on a system socket fails within a
+ * moment; on a p2f_net connection it waits for the hook first.
+ */
+void p2f_http_init(p2f_http *h, int timeout_ms, const p2f_flag *stop);
+int p2f_http_next(p2f_client *c, const char *path_query, int64_t range_start,
+                  int64_t range_end, p2f_http *h);
+int p2f_http_is_open(const p2f_http *h);
 /* Read body bytes. Return >0 bytes, 0 at the end, <0 on error. */
 ssize_t p2f_http_read(p2f_http *h, void *out, size_t n);
 /* Read the whole body (NUL-terminated). Limit: max bytes. */
@@ -124,6 +143,35 @@ int p2f_get_json(p2f_client *c, const char *path_query, char **body);
  */
 int p2f_get_raw(p2f_client *c, const char *path_query, int timeout_ms,
                 int *status, char **body, int *retry_after_ms);
+
+/* ---- Several connections (p2f_parallel.c) ------------------------------ */
+
+typedef struct {
+    const char *path_query;
+    const uint8_t *key, *iv;
+    int64_t start, end;       /* the bytes start..end-1 of the file */
+    int connections;
+    int idle_timeout_ms;
+    /* Both are called on the calling thread. write gets the plaintext, in
+     * order. progress gets how many bytes arrived so far, written or not
+     * (it can go down); non-zero stops. Both return a P2F_ code. */
+    int (*write)(void *user, const uint8_t *buf, size_t len);
+    int (*progress)(void *user, int64_t received);
+    void *user;
+} p2f_parallel_job;
+
+/* The server (or this system) cannot do it; nothing was written after the
+ * last write call, so go on from there with one request. */
+#define P2F_PARALLEL_NO 1
+
+int p2f_parallel_fetch(p2f_client *c, const p2f_parallel_job *job);
+
+/* A client for the same server with the same settings, for another thread. */
+p2f_client *p2f_client_clone(const p2f_client *c);
+
+/* An error status came: keep it and the reason, close h, and return
+ * P2F_ERR_NET if asking again can help, else P2F_ERR_HTTP (p2f_download.c). */
+int p2f_raw_refused(p2f_client *c, p2f_http *h, const char *what);
 
 /* Percent-encode like JavaScript encodeURIComponent. Caller frees. */
 char *p2f_urlencode(const char *s);

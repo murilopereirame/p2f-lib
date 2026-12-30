@@ -3,6 +3,11 @@
 //
 //   node tools/mock_server.mjs <root_dir> <port> <token>
 // Env: CUT_AFTER=N    drop the first /api/raw stream after N bytes
+//      CUT_EVERY=N    drop every /api/raw answer after N bytes
+//      HANG_RAW=a,b,...  these /api/raw requests (1 is the first) send 100000
+//                     bytes and then nothing more; "all" is every one
+//      MAX_RAW=N      503 for more than N /api/raw answers at the same time
+//      PEAK_LOG=file  write the most /api/raw answers at the same time to file
 //      IGNORE_RANGE=1 answer Range requests with 200 and the whole file
 //      TLS_CERT=cert.pem TLS_KEY=key.pem  serve HTTPS (TLS 1.2 max, as on many servers)
 //      PREPARE_MS=N   a file needs N ms of "preparing" before /api/torrent
@@ -37,6 +42,10 @@ const [root, port, token] = process.argv.slice(2);
 const cutAfter = process.env.CUT_AFTER ? Number(process.env.CUT_AFTER) : -1;
 const ignoreRange = process.env.IGNORE_RANGE === "1";
 let cutDone = false;
+const cutEvery = Number(process.env.CUT_EVERY ?? -1);
+const hangRaw = (process.env.HANG_RAW ?? "").split(",");
+const maxRaw = Number(process.env.MAX_RAW ?? Infinity);
+let rawNow = 0, rawPeak = 0;
 const prepareMs = Number(process.env.PREPARE_MS ?? 0);
 const oldServer = process.env.OLD_SERVER === "1";
 const torrentFail = (process.env.TORRENT_FAIL ?? "").split(",").filter(Boolean);
@@ -196,6 +205,14 @@ const handler = (req, res) => {
       res.writeHead(fail === "503" ? 503 : 404, { "Content-Type": "text/html", Server: "proxy/1.0" });
       return res.end("<html>a page from the proxy</html>");
     }
+    if (rawNow >= maxRaw) {
+      res.writeHead(503, { "Content-Type": "text/html", Server: "proxy/1.0" });
+      return res.end("<html>too many connections</html>");
+    }
+    rawNow++;
+    res.on("close", () => rawNow--);
+    if (rawNow > rawPeak && process.env.PEAK_LOG) fs.writeFileSync(process.env.PEAK_LOG, `${rawPeak = rawNow}`);
+    const hang = hangRaw.includes("all") || hangRaw.includes(String(rawCount));
     let start = 0, end = st.size - 1;
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
     if (m && !ignoreRange) {
@@ -217,7 +234,8 @@ const handler = (req, res) => {
     if (ranged) headers["Content-Range"] = `bytes ${start}-${end}/${st.size}`;
     res.writeHead(ranged ? 206 : 200, headers);
     let sent = 0, dropLeft = drop;
-    const cut = cutAfter >= 0 && !cutDone;
+    const cut = cutEvery >= 0 || (cutAfter >= 0 && !cutDone);
+    const cutAt = cutEvery >= 0 ? cutEvery : cutAfter;
     if (cut) cutDone = true;
     const rs = fs.createReadStream(abs, end >= blockStart ? { start: blockStart, end } : { start: blockStart });
     let flipped = false;
@@ -225,8 +243,13 @@ const handler = (req, res) => {
       let out = cipher.update(chunk);
       if (dropLeft > 0) { const d = Math.min(dropLeft, out.length); out = out.subarray(d); dropLeft -= d; }
       if (corrupt && !flipped && out.length > 0) { out = Buffer.from(out); out[0] ^= 0xff; flipped = true; }
-      if (cut && sent + out.length > cutAfter) {
-        res.write(out.subarray(0, cutAfter - sent));
+      if (hang && sent + out.length > 100000) {
+        res.write(out.subarray(0, 100000 - sent));
+        rs.destroy();
+        return;
+      }
+      if (cut && sent + out.length > cutAt) {
+        res.write(out.subarray(0, cutAt - sent));
         rs.destroy();
         res.socket.destroy();
         return;
